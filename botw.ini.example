@@ -1,0 +1,58 @@
+# WildWinds — The Legend of Zelda: Breath of the Wild (Switch 2 Edition PC) configuration reference
+# Copy to botw.ini beside botw.exe to customize, or press F1 in-game to change settings live.
+# Every key is optional; fresh installs start on safe, hardware-agnostic defaults.
+
+[display]
+fullscreen = 0
+window_size = 1920x1080
+vk_present = mailbox
+perf_overlay = off
+upscaler = fsr
+upscaler_preset = quality
+sharpness = 80
+dlss_preset = auto
+reflex = off
+fg_mode = off
+fg_mult = 2x
+
+[graphics]
+# Output canvas & HUD resolution (restart): original (1440p), 720, 900, 1080, 1440, 2160 (4K)
+resolution = original
+# Shadow map resolution multiplier (restart, smart-capped per tier): 1, 2, 3, 4
+shadow_scale = 1
+# Anisotropic texture filtering (restart): game, 2, 4, 8, 16
+aniso = 16
+
+[frame rate]
+fps_limit = 60
+
+[audio]
+volume = 100
+audio_channels = stereo
+
+[input]
+pad_layout = auto
+motion = 1
+rumble_strength = 130
+stick_deadzone = 8
+lstick_sens = 100
+rstick_sens = 100
+
+[language]
+# Leave blank or 'auto' to follow your Windows locale; supports all 15 Switch 2 BotW languages.
+# lang = auto
+# Menu theme: wildwinds (Sheikah Slate), light, dark
+# menu_theme = wildwinds
+
+[performance]
+# Async pipeline compile policy: fullscreen (default, zero stall), any (50 ms cap), strict
+# pipe_skip = fullscreen
+# Short kernel wait spin in microseconds (default 20; auto-disabled below 6 logical CPUs)
+# kspin_us = 20
+# Dedicated VMA texture pool & default VMA block size in MiB (default 64)
+# tex_block_mib = 64
+# vma_block_mib = 64
+# Cap on idle released texture VRAM in MiB (default 256)
+# tex_released_mib = 256
+# Background Vulkan command recorder thread (default 1 on all GPUs; set 0 to troubleshoot)
+# vk_recorder = 1

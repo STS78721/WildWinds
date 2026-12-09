@@ -1,0 +1,16 @@
+{
+  "_comment": "The Legend of Zelda: Breath of the Wild - Switch 2 Edition (1.9.0) ExeFS. Hashes only; no game data.",
+  "short_name": "botw",
+  "display_name": "The Legend of Zelda: Breath of the Wild",
+  "port_version": "0.1.0",
+  "display_version": "1.9.0",
+  "title_id": "04007EF00011E001",
+  "wraps": [],
+  "exefs_sha256": {
+    "main": "fcb05e1a41944e5188b5cd0bd18546afaaf1be0200b2e3a16cb8aea8f456fc82",
+    "main.npdm": "61371339c29a57bab9c326beb72f90db056442ca95ba7d557ec4790c1ce75872",
+    "rtld": "e8ef0da5d4e54a16e302c0080131ebd865950e34714e36839571dd56cfc4557b",
+    "sdk": "6628bc5bbab89382006e8bd39990f98103c07f58c6697fc351369f76176769d9",
+    "subsdk0": "32dca1eb85b5a8ee333a855b936b5fd71b46e2d122bc7c0256ea07d85bff2488"
+  }
+}
