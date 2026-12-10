@@ -1602,14 +1602,15 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         // than `own` (prevents transient-target finalize races from substituting d32f for r32f or 720p for 1440p).
         Tex *own = e, *any = NULL;
         e = NULL;
-        int want_ds = own ? (own->f.depth || own->f.stencil) : 0;
+        TexVkFormat want_f;
+        int want_ds_known = own != NULL || tex_vk_format(s->t.d.format, &want_f);
+        int want_ds = own ? (own->f.depth || own->f.stencil) : (want_ds_known && (want_f.depth || want_f.stencil));
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
             if (p->released) continue;
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
-            if (own && own->wr_seq) {
-                int p_ds = p->f.depth || p->f.stencil;
-                if (p_ds != want_ds || p->wr_seq <= own->wr_seq) continue;
-            }
+            int p_ds = p->f.depth || p->f.stencil;
+            if (want_ds_known && p_ds != want_ds) continue;
+            if (own && own->wr_seq && p->wr_seq <= own->wr_seq) continue;
             if (!any || p->wr_seq > any->wr_seq) any = p;
         }
         if (!e) e = any ? any : own;

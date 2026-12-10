@@ -137,8 +137,10 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
-static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
-static uint32_t g_flip_idx;
+typedef struct { uint32_t idx; uint64_t pid; } PendingFlip;
+static PendingFlip g_pending_flips[MAX_IMAGES]; // swapchain images submitted by vk_present_blit* and awaiting flip
+static int g_pending_flip_n;
+static uint64_t g_sc_gen;                       // incremented whenever pending flips are flushed or swapchain rebuilt
 static int g_fg_hist_ready;      // 1 when vk_fg_capture_record has >=2 valid real frames for optical-flow interpolation
 static int g_last_overlay;       // 1 when the last real frame drew the ImGui overlay (re-drawn on FG frames too)
 
@@ -289,7 +291,7 @@ static uint64_t g_reflex_val;
 static uint64_t g_reflex_frame_next;            // the last ID handed out
 static uint64_t g_reflex_frame;                 // the frame the game simulates now
 static _Thread_local uint64_t t_reflex_submit;  // the frame whose work this thread submits; 0: g_reflex_frame
-static uint64_t g_blit_pid, g_flip_pid;         // the frame of the blit being made and of the present waiting (g_pl)
+static uint64_t g_blit_pid;                     // the frame of the blit being made (g_pl, legacy path)
 static uint64_t g_last_pid;                     // the last present ID presented (g_pl): present IDs only go up
 static int g_reflex_mode = -1;   // 0=off, 1=on, 2=boost
 static uint32_t g_reflex_min_us = 1;
@@ -587,17 +589,14 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
-// Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
-// first; the device release drops it.
-static void flip_locked(void) {
-    if (!g_flip_on) return;
-    g_flip_on = 0;
+// Presents one acquired-and-submitted swapchain image (g_pl held).
+static void present_idx_locked(uint32_t idx, uint64_t flip_pid) {
     if (!g_sc) return;
     VkCtx *c = vk_ctx();
     uint64_t pid = 0;
     VkPresentIdKHR pid_info = {0};
     if (c && c->has_nv_reflex) {
-        pid = g_flip_pid > g_last_pid ? g_flip_pid : g_last_pid + 1;
+        pid = flip_pid > g_last_pid ? flip_pid : g_last_pid + 1;
         g_last_pid = pid;
         pid_info.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
         pid_info.swapchainCount = 1;
@@ -607,15 +606,26 @@ static void flip_locked(void) {
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                            .pNext = (c && c->has_nv_reflex) ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
-                           .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
-                           .pImageIndices = &g_flip_idx};
+                           .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
+                           .pImageIndices = &idx};
     vk_queue_lock();
     VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
     vk_queue_unlock();
     if (c && c->has_nv_reflex) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
-    if (c) latency_note(c, pid ? pid : g_flip_pid);
+    if (c) latency_note(c, pid ? pid : flip_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+}
+
+// Flushes every waiting deferred present in FIFO order (g_pl held). Called before swapchain rebuild or legacy flip.
+static void flip_all_locked(void) {
+    if (!g_pending_flip_n) return;
+    PendingFlip list[MAX_IMAGES];
+    int n = g_pending_flip_n;
+    memcpy(list, g_pending_flips, (size_t)n * sizeof list[0]);
+    g_pending_flip_n = 0;
+    g_sc_gen++;
+    for (int i = 0; i < n; i++) present_idx_locked(list[i].idx, list[i].pid);
 }
 
 static void free_capture(void) {
@@ -629,7 +639,7 @@ static void free_capture(void) {
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
-    flip_locked();   // the acquired image goes out before its swapchain is replaced
+    flip_all_locked();   // every acquired image goes out before its swapchain is replaced
     VkCtx *c = vk_ctx();
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
@@ -652,7 +662,7 @@ static int create_swapchain(void) {
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     uint32_t count = caps.minImageCount + 1;
-    if (count < 4) count = 4;   // headroom for simultaneous real + interpolated FrameGen swapchain image
+    if (count < 5) count = 5;   // headroom for DWM + 2 decoupled real frames + interpolated FrameGen + spare
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
@@ -699,6 +709,7 @@ static int create_swapchain(void) {
         if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
     }
     free_capture();
+    g_sc_gen++;
     g_fg_hist_ready = 0;
     vk_fg_reset_history();
     vk_queue_unlock();
@@ -895,12 +906,14 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
-static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
+static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer,
+                          uint64_t explicit_pid, VkPresentTicket *out) {
+    if (out) memset(out, 0, sizeof *out);
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    if (!out || g_pending_flip_n >= MAX_IMAGES) flip_all_locked();
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -1011,12 +1024,13 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     // Capture clean game picture (before ImGui overlay) into GPU optical-flow FG history when Frame Generation is active.
+    int fg_ready = 0, fg_prev = -1, fg_cur = -1;
     if (vk_fg_active_multiplier() > 1) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        int ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                         g_sc_ext.width, g_sc_ext.height);
-        __atomic_store_n(&g_fg_hist_ready, ready, __ATOMIC_RELAXED);
+        fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        g_sc_ext.width, g_sc_ext.height, &fg_prev, &fg_cur);
+        __atomic_store_n(&g_fg_hist_ready, fg_ready, __ATOMIC_RELAXED);
         last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         last_write = 0;
@@ -1077,10 +1091,21 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
         g_ts_on[slot] = (uint8_t)timed;
-        g_flip_on = 1;
-        g_flip_idx = idx;
-        g_flip_pid = g_blit_pid;
-        if (!defer) flip_locked();
+        uint64_t use_pid = explicit_pid ? explicit_pid : g_blit_pid;
+        if (!defer) {
+            present_idx_locked(idx, use_pid);
+        } else {
+            g_pending_flips[g_pending_flip_n++] = (PendingFlip){.idx = idx, .pid = use_pid};
+            if (out) {
+                out->ok = 1;
+                out->sc_idx = idx;
+                out->sc_gen = g_sc_gen;
+                out->pid = use_pid;
+                out->fg_ready = fg_ready;
+                out->fg_prev = fg_prev;
+                out->fg_cur = fg_cur;
+            }
+        }
     } else {
         vk_device_fault_report(r);
         rt_log("gfx: present submit failed (%d)", (int)r);
@@ -1099,31 +1124,54 @@ out:
 }
 
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 0);
+    present_image(src, layout, fmt, w, h, crop, 0, 0, NULL);
 }
 
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 1);
+    present_image(src, layout, fmt, w, h, crop, 1, 0, NULL);
+}
+
+void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                            uint64_t pid, VkPresentTicket *out) {
+    present_image(src, layout, fmt, w, h, crop, 1, pid, out);
 }
 
 void vk_present_flip(void) {
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    flip_all_locked();
     plat_rmutex_unlock(&g_pl);
 }
 
-// Synthesises and immediately presents an optical-flow interpolated frame at alpha in (0, 1) while real frame N
-// stays queued in g_flip_idx (presented afterwards by vk_present_flip).
-int vk_present_fg_frame(float alpha) {
+void vk_present_flip_ticket(const VkPresentTicket *t) {
+    if (!t || !t->ok) return;
+    plat_rmutex_lock(&g_pl);
+    if (g_sc && t->sc_gen == g_sc_gen) {
+        int found = -1;
+        for (int i = 0; i < g_pending_flip_n; i++) {
+            if (g_pending_flips[i].idx == t->sc_idx) { found = i; break; }
+        }
+        if (found >= 0) {
+            uint64_t pid = g_pending_flips[found].pid;
+            for (int i = found; i + 1 < g_pending_flip_n; i++) g_pending_flips[i] = g_pending_flips[i + 1];
+            g_pending_flip_n--;
+            present_idx_locked(t->sc_idx, pid);
+        }
+    }
+    plat_rmutex_unlock(&g_pl);
+}
+
+// Synthesises and immediately presents an optical-flow interpolated frame at alpha in (0, 1) from (prev_slot -> cur_slot)
+// while the real frame stays queued in g_pending_flips until vk_present_flip_ticket presents it.
+static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int check_gen, uint64_t sc_gen) {
     VkCtx *c = vk_ctx();
     if (!c) return 0;
     int ok = 0;
-    plat_rmutex_lock(&g_pl);
     if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready ||
-        !vk_fg_can_interp(g_sc_ext.width, g_sc_ext.height) || g_sc_n < 3) goto out;
+        (check_gen && sc_gen != g_sc_gen) ||
+        !vk_fg_can_interp(g_sc_ext.width, g_sc_ext.height) || g_sc_n < 3) return 0;
 
     unsigned slot = g_frame % FRAMES;
-    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) goto out;
+    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) return 0;
     uint64_t tv[2];
     if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
                                                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
@@ -1134,7 +1182,7 @@ int vk_present_fg_frame(float alpha) {
     VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 50000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vk_device_fault_report(r);
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
 
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {
@@ -1151,8 +1199,8 @@ int vk_present_fg_frame(float alpha) {
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    ok = vk_fg_interp_record(cb, alpha, dst, g_sc_ext.width, g_sc_ext.height);
-    if (!ok && !vk_fg_blit_cur_record(cb, dst, g_sc_ext.width, g_sc_ext.height)) {
+    ok = vk_fg_interp_record(cb, alpha, prev_slot, cur_slot, dst, g_sc_ext.width, g_sc_ext.height);
+    if (!ok && !vk_fg_blit_cur_record(cb, cur_slot, dst, g_sc_ext.width, g_sc_ext.height)) {
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
@@ -1205,7 +1253,20 @@ int vk_present_fg_frame(float alpha) {
         ok = 0;
     }
     g_frame++;
-out:
+    return ok;
+}
+
+int vk_present_fg_frame(float alpha) {
+    plat_rmutex_lock(&g_pl);
+    int ok = present_fg_frame_locked(alpha, -1, -1, 0, 0);
+    plat_rmutex_unlock(&g_pl);
+    return ok;
+}
+
+int vk_present_fg_frame_ticket(float alpha, const VkPresentTicket *t) {
+    if (!t || !t->ok || !t->fg_ready || t->fg_prev < 0 || t->fg_cur < 0) return 0;
+    plat_rmutex_lock(&g_pl);
+    int ok = present_fg_frame_locked(alpha, t->fg_prev, t->fg_cur, 1, t->sc_gen);
     plat_rmutex_unlock(&g_pl);
     return ok;
 }
@@ -1226,7 +1287,8 @@ void gfx_window_release_vk(void) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
-        g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
+        g_pending_flip_n = 0;   // its blit is done (device idle); the swapchain goes away unpresented
+        g_sc_gen++;
         menu_vk_release();
         vk_fg_release();
         vk_fsr_release();

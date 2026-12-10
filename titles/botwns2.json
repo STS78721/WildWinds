@@ -3,7 +3,7 @@
   "short_name": "botw",
   "display_name": "WildWinds",
   "subtitle": "Breath of the Wild — Switch 2 Edition  ·  Pure-Rust Native PC Recompilation",
-  "port_version": "0.1.0",
+  "port_version": "0.1.1",
   "display_version": "1.9.0",
   "exe_name": "botw.exe",
   "ini_name": "botw.ini",
@@ -96,7 +96,7 @@
     "stick_deadzone": "8",
     "volume": "100",
     "menu_theme": "wildwinds",
-    "pipe_skip": "fullscreen",
+    "pipe_skip": "any",
     "pipe_prebuild": "1"
   }
 }

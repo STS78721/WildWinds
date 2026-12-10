@@ -706,7 +706,7 @@ static int setup_main(int argc, char **argv) {
     float phase = 1.2f;
     bool quit = false;
     int frame = 0;
-    const char *ver_str = pl.version.empty() ? "0.1.0" : pl.version.c_str();
+    const char *ver_str = pl.version.empty() ? "0.1.1" : pl.version.c_str();
     while (!quit) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {

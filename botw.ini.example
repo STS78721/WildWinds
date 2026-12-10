@@ -45,8 +45,8 @@ rstick_sens = 100
 # menu_theme = wildwinds
 
 [performance]
-# Async pipeline compile policy: fullscreen (default, zero stall), any (50 ms cap), strict
-# pipe_skip = fullscreen
+# Async pipeline compile policy: any (default, 50 ms budget on full-screen/shadow passes for zero transition flicker), fullscreen, strict
+# pipe_skip = any
 # Short kernel wait spin in microseconds (default 20; auto-disabled below 6 logical CPUs)
 # kspin_us = 20
 # Dedicated VMA texture pool & default VMA block size in MiB (default 64)

@@ -817,13 +817,23 @@ static uint64_t present_period(const win_t *o) {
 }
 
 // MacNativeGames nvn_pace.h: the present slot is the previous slot plus one period. Early: wait for the slot. Late by
-// less than a period: present at once and keep the phase. Behind by a period or more: restart from now, no catch-up
-// burst. Returns the ns to wait.
-static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
-    if (!period || !*target) { *target = now; return 0; }
+// less than a period: present at once and keep the phase. Behind by a period or more: restart from now (snapped to the
+// 60 Hz vsync grid when running whole-vsync steps so o->avail never drifts out of phase with vsync_main and causes
+// 33 ms double-sleep beats). Returns the ns to wait.
+static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period, int vsync_locked) {
+    if (!period) { *target = now; return 0; }
+    uint64_t snap_now = now;
+    if (vsync_locked) {
+        uint64_t tick = gfx_vsync_ticks();
+        if (tick) {
+            uint64_t vt = gfx_vsync_time_ns(tick);
+            if (vt <= now && now - vt < period * 2) snap_now = vt;
+        }
+    }
+    if (!*target) { *target = snap_now; return 0; }
     uint64_t next = *target + period;
     if (now <= next) { *target = next; return next - now; }
-    *target = now - next < period ? next : now;
+    *target = now - next < period ? next : snap_now;
     return 0;
 }
 
@@ -897,12 +907,17 @@ NVN_API(nvnQueuePresentTexture) {
     mtf_clamp_crop(t, crop);
     if (crop[2] > 0 && crop[3] > 0)
         res_record_game_surface(t->d.width, t->d.height, crop[0], crop[1], crop[2], crop[3]);
+    int vsync_locked = !frame_step_realtime() && gfx_vsync_ticks() > 0;
     uint64_t period = present_period(o), now = kern_now_ns();
-    uint64_t slot = now + pace(&o->pace, now, period);
+    uint64_t slot = now + pace(&o->pace, now, period, vsync_locked);
     gfx_backend()->present(t, crop, slot);
     o->ticket[idx] = o->presents;
     // Image `idx` scans out during [o->pace, o->pace + period) and is released for reuse at o->pace + period.
-    o->avail[idx] = (o->pace ? o->pace : slot) + period;
+    // Under whole-vsync locking, release 1 ms before the next vblank so nvnSyncWait never wakes 0.1 ms after
+    // vsync_main and misses a tick (which caused 33-37 ms double-sleep stutter beats on BotW).
+    uint64_t avail = (o->pace ? o->pace : slot) + period;
+    if (vsync_locked && avail > 1000000ull) avail -= 1000000ull;
+    o->avail[idx] = avail;
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     rt_frame_presented(t, crop, o->presents);
 }

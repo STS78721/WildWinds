@@ -12,10 +12,10 @@
 [![Pure Rust](https://img.shields.io/badge/pipeline-Pure%20Rust%20%28Zero%20Python%20%C2%B7%20Zero%20.NET%29-DEA584?style=for-the-badge&logo=rust&logoColor=black)](#-pure-rust-pipeline)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-pure-rust-pipeline)
 [![Edition](https://img.shields.io/badge/Switch%202%20Edition-v1.9.0-2CE6FF?style=for-the-badge&labelColor=0B151B)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.1.0-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.1.0)
+[![Release](https://img.shields.io/badge/release-0.1.1-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.1.1)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](#-credits--licence)
 
-**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-010)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/WildWinds/issues)**
+**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-011)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/WildWinds/issues)**
 
 </div>
 
@@ -25,10 +25,10 @@
 > **No game files are included.** You need your own legally dumped copy of **The Legend of Zelda: Breath of the Wild — Nintendo Switch 2 Edition (`v1.9.0`, Title ID `04007EF00011E001`)** as either a `.nup` container or extracted `ExeFS` and `RomFS` folders. This repository contains only the recompiler, native runtime, launcher, and setup wizard.
 
 > [!NOTE]
-> **Initial Pure-Rust Early Release (`0.1.0`) & Issue Reports Welcome:** WildWinds launches directly on the **100% Pure-Rust** setup, lifting, shader compilation, and launcher pipeline — complete with locked `60 FPS` frame pacing, camera-motion DLSS/DLAA & 2x–6x Frame Generation, async non-blocking GPL shaders, Expansion Pass + Switch 2 Edition Upgrade Pack (`aocup:`) support, and a bespoke **Sheikah Slate** visual identity. If you spot visual quirks or hardware-specific issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
+> **What's New in `0.1.1`:** Decoupled 2-stage blit and display-flip pacing (`0.000 ms` steady 4K Hateno jitter, `59.98 fps` steady 1% low even with NVIDIA Reflex Boost + Mailbox), race-free 4-slot `2x`–`6x` optical-flow Frame Generation pacing, vsync-locked NVN acquire timing, and zero cold-cache menu/window transition flickers (`pipe_skip = any` + depth/color aspect guards). If you spot visual quirks or hardware-specific issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
 
 > [!TIP]
-> **Clean Zero-Config Defaults:** SteelTemple WildWinds ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off, `60 FPS` pacing, async non-blocking pipeline compilation (`pipe_skip = fullscreen`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4 / 4.5, Intel XeSS, Frame Generation, shadows, and controls anytime inside **WildWindsLauncher** or the in-game `F1` menu.
+> **Clean Zero-Config Defaults:** SteelTemple WildWinds ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off, `60 FPS` pacing, flicker-free async GPL compilation (`pipe_skip = any`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4 / 4.5, Intel XeSS, Frame Generation, shadows, and controls anytime inside **WildWindsLauncher** or the in-game `F1` menu.
 
 ## 🦀 Pure-Rust Pipeline
 
@@ -61,9 +61,9 @@ flowchart LR
 <tr>
 <td width="50%" valign="top">
 
-### ⚡ Locked 60 FPS Frame Pacing & Stutter-Free Pipelines
-- **Precision Frame Pacing (`16.667 ms` flat):** Tuned present queue pacing (`0.000 ms` past target) and `kspin_us = 20` short kernel wait spin eliminate micro-stutter and wake-up jitter across both native 60 FPS and high-refresh Frame Generation output.
-- **Zero-Stall Graphics Pipeline Libraries (`pipe_skip = fullscreen`):** Background GPL workers compile and fast-link new pipelines (`0.01 ms`) without freezing Hyrule traversal, shrines, or fast travel.
+### ⚡ Decoupled Locked 60 FPS Pacing & Zero-Flicker Pipelines
+- **2-Stage Decoupled Frame Pacing (`16.667 ms` flat):** Dedicated blit and display-flip threads plus vsync-locked NVN acquire timing hold steady 4K gameplay at `0.000 ms` frame-to-frame jitter (`59.98 fps` 1% low) — even with NVIDIA Reflex Boost + Mailbox active.
+- **Zero-Flicker Graphics Pipeline Libraries (`pipe_skip = any`):** Background GPL workers fast-link new pipelines (`0.01 ms`) while guaranteeing full-screen lighting/UI quads and post-menu shadow passes finish within a 50 ms frame budget — zero red flashes or 1-frame shadow flickers on Inventory and Map transitions.
 - **Render-Target Write-Sequence Safety:** Monotonic GPU write-sequence tracking (`wr_seq`) and aspect guards prevent transient render-target reuse glitches and NaN light flickering during camera motion.
 - **64 MiB VMA Pools + 256 MiB Released Cap:** Dedicated 64 MiB texture/buffer blocks, background headroom allocation, and an automatic 256 MiB released-texture cap keep VRAM lean across long sessions.
 
@@ -89,26 +89,27 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 </tr>
 </table>
 
-## 📊 Status (`0.1.0`)
+## 📊 Status (`0.1.1`)
 
 | Area | State |
 |---|---|
-| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.1.0`) |
-| Boot, menus, Great Plateau, Hateno Village & Hyrule 3D gameplay (locked 60 FPS) | ✅ Playable |
+| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.1.1`) |
+| Boot, menus, Great Plateau, Hateno Village & Hyrule 3D gameplay (decoupled locked 60 FPS) | ✅ Playable |
 | Switch 2 Edition Upgrade Pack (`aocup:`) & Expansion Pass (`aoc:`) multi-mount DLC | ✅ Working |
-| Async non-blocking shader/pipeline compilation & 64 MiB VMA pools | ✅ Working |
+| Zero-flicker async GPL shader/pipeline compilation & 64 MiB VMA pools | ✅ Working |
 | Camera-motion NVIDIA DLSS 4 / 4.5, DLAA, AMD FSR 1.0 & Intel XeSS | ✅ Working |
-| Evenly-paced Frame Generation (`2x`–`6x`), Smart Shadows (`1x`–`4x`) & Reflex | ✅ Working |
+| Decoupled 4-slot Frame Generation (`2x`–`6x`), Smart Shadows (`1x`–`4x`) & Reflex Boost | ✅ Working |
 | Audio, saves, Amiibo, mods & all 15 languages | ✅ Working |
 | Online services | ❌ Not supported, by design |
 
 ## 🚀 Quick start
 
-**1. Install SteelTemple WildWinds (`0.1.0`)**
+**1. Install SteelTemple WildWinds (`0.1.1`)**
 
-Download **`0.1.0`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.1.0)**:
-- **Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.1.0-Full-Setup-Wizard.exe`** (no administrator rights required).
-- **Portable:** Extract **`SteelTemple-WildWinds-0.1.0-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
+Download **`0.1.1`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.1.1)**:
+- **Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.1.1-Full-Setup-Wizard.exe`** (no administrator rights required).
+- **Portable:** Extract **`SteelTemple-WildWinds-0.1.1-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
+- **Update from `0.1.0`:** Use **WildWindsLauncher**'s built-in updater or extract **`SteelTemple-WildWinds-0.1.1-Update.zip`** over your install folder.
 
 **2. Set up from your Switch 2 Edition `v1.9.0` dump**
 

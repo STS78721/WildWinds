@@ -11,6 +11,8 @@
 #include "vk.h"
 #include "vk_fg.h"
 
+#define FG_HIST_SLOTS 4
+
 static struct {
     int tried, ok;
     PFN_vkCmdPushDescriptorSetKHR push;
@@ -18,13 +20,15 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline pipe;
     VkSampler sampler;
-    // hist[0], hist[1]: ping-pong clean real frames (RGBA8_UNORM); out: compute interpolation output (RGBA8_UNORM)
-    VkImage hist[2], out;
-    VmaAllocation hist_alloc[2], out_alloc;
-    VkImageView hist_view[2], out_view;
+    // hist[0..3]: 4-slot ring of clean real frames (RGBA8_UNORM) so present_main can capture frame N+1
+    // concurrently while flip_main interpolates (N-1, N); out: compute interpolation output (RGBA8_UNORM)
+    VkImage hist[FG_HIST_SLOTS], out;
+    VmaAllocation hist_alloc[FG_HIST_SLOTS], out_alloc;
+    VkImageView hist_view[FG_HIST_SLOTS], out_view;
     uint32_t w, h;
-    int cur_idx;      // slot holding the most recent real frame N; cur_idx ^ 1 holds frame N-1
-    int hist_count;   // 0=empty, 1=have cur only, >=2=have both prev & cur
+    uint64_t hist_seq;   // monotonic capture counter; slot = hist_seq & (FG_HIST_SLOTS - 1)
+    int cur_idx;         // slot holding the most recent real frame N
+    int hist_count;      // 0=empty, 1=have cur only, >=2=have both prev & cur
     uint64_t gen_frames;
 } FG;
 
@@ -95,7 +99,7 @@ static int fg_init(VkCtx *c) {
 }
 
 static void free_images(VkCtx *c) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < FG_HIST_SLOTS; i++) {
         if (FG.hist_view[i]) vkDestroyImageView(c->device, FG.hist_view[i], NULL);
         if (FG.hist[i]) vmaDestroyImage(c->vma, FG.hist[i], FG.hist_alloc[i]);
         FG.hist_view[i] = VK_NULL_HANDLE;
@@ -106,6 +110,8 @@ static void free_images(VkCtx *c) {
     FG.out_view = VK_NULL_HANDLE;
     FG.out = VK_NULL_HANDLE;
     FG.w = FG.h = 0;
+    FG.hist_seq = 0;
+    FG.cur_idx = 0;
     __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE);
 }
 
@@ -133,28 +139,39 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     }
     VkImageUsageFlags hu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!make_rgba8(c, w, h, hu, &FG.hist[0], &FG.hist_alloc[0], &FG.hist_view[0]) ||
-        !make_rgba8(c, w, h, hu, &FG.hist[1], &FG.hist_alloc[1], &FG.hist_view[1]) ||
-        !make_rgba8(c, w, h, ou, &FG.out, &FG.out_alloc, &FG.out_view)) {
+    for (int i = 0; i < FG_HIST_SLOTS; i++) {
+        if (!make_rgba8(c, w, h, hu, &FG.hist[i], &FG.hist_alloc[i], &FG.hist_view[i])) {
+            free_images(c);
+            return 0;
+        }
+    }
+    if (!make_rgba8(c, w, h, ou, &FG.out, &FG.out_alloc, &FG.out_view)) {
         free_images(c);
         return 0;
     }
     FG.w = w;
     FG.h = h;
+    FG.hist_seq = 0;
     FG.cur_idx = 0;
     __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE);
     return 1;
 }
 
-int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, uint32_t w, uint32_t h) {
+int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, uint32_t w, uint32_t h,
+                         int *out_prev, int *out_cur) {
+    if (out_prev) *out_prev = -1;
+    if (out_cur) *out_cur = -1;
     VkCtx *c = vk_ctx();
     if (!c || !w || !h) return 0;
     if (!FG.tried) fg_init(c);
     if (!FG.ok || !ensure_images(c, w, h)) return 0;
 
-    // Advance ping-pong slot so cur_idx receives frame N while cur_idx^1 preserves frame N-1.
-    FG.cur_idx ^= 1;
-    VkImage dst = FG.hist[FG.cur_idx];
+    // Advance 4-slot ring so cur receives frame N while previous frames stay intact for flip_main interpolation.
+    uint64_t seq = FG.hist_seq++;
+    int cur = (int)(seq & (FG_HIST_SLOTS - 1));
+    int prev = (int)((seq - 1u) & (FG_HIST_SLOTS - 1));
+    FG.cur_idx = cur;
+    VkImage dst = FG.hist[cur];
     const VkPipelineStageFlags2 XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT, CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     img_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 CS | XF, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -166,8 +183,10 @@ int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout
     img_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     int hc = __atomic_load_n(&FG.hist_count, __ATOMIC_ACQUIRE);
-    if (hc < 2) hc++;
+    if (hc < FG_HIST_SLOTS) hc++;
     __atomic_store_n(&FG.hist_count, hc, __ATOMIC_RELEASE);
+    if (out_cur) *out_cur = cur;
+    if (out_prev) *out_prev = hc >= 2 ? prev : -1;
     return hc >= 2;
 }
 
@@ -177,10 +196,11 @@ int vk_fg_can_interp(uint32_t w, uint32_t h) {
     return 1;
 }
 
-int vk_fg_blit_cur_record(VkCommandBuffer cb, VkImage dst_swap_img, uint32_t w, uint32_t h) {
-    if (!FG.ok || !FG.hist[FG.cur_idx] || FG.w != w || FG.h != h) return 0;
+int vk_fg_blit_cur_record(VkCommandBuffer cb, int cur_slot, VkImage dst_swap_img, uint32_t w, uint32_t h) {
+    int slot = (cur_slot >= 0 && cur_slot < FG_HIST_SLOTS) ? cur_slot : FG.cur_idx;
+    if (!FG.ok || slot < 0 || slot >= FG_HIST_SLOTS || !FG.hist[slot] || FG.w != w || FG.h != h) return 0;
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    VkImage src = FG.hist[FG.cur_idx];
+    VkImage src = FG.hist[slot];
     img_barrier(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 CS | XF, 0, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkImageBlit r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -194,15 +214,18 @@ int vk_fg_blit_cur_record(VkCommandBuffer cb, VkImage dst_swap_img, uint32_t w, 
     return 1;
 }
 
-int vk_fg_interp_record(VkCommandBuffer cb, float alpha, VkImage dst_swap_img, uint32_t w, uint32_t h) {
+int vk_fg_interp_record(VkCommandBuffer cb, float alpha, int prev_slot, int cur_slot, VkImage dst_swap_img,
+                        uint32_t w, uint32_t h) {
     if (!vk_fg_can_interp(w, h)) return 0;
+    int cur_idx = (cur_slot >= 0 && cur_slot < FG_HIST_SLOTS) ? cur_slot : FG.cur_idx;
+    int prev_idx = (prev_slot >= 0 && prev_slot < FG_HIST_SLOTS) ? prev_slot : ((cur_idx + FG_HIST_SLOTS - 1) & (FG_HIST_SLOTS - 1));
+    if (!FG.hist_view[prev_idx] || !FG.hist_view[cur_idx] || !FG.out_view) return 0;
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     img_barrier(cb, FG.out, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                 XF | CS, 0, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-    int prev_idx = FG.cur_idx ^ 1;
     VkDescriptorImageInfo pi = {FG.sampler, FG.hist_view[prev_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo ci = {FG.sampler, FG.hist_view[FG.cur_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ci = {FG.sampler, FG.hist_view[cur_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo oi = {VK_NULL_HANDLE, FG.out_view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet wr[3] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,

@@ -136,8 +136,20 @@ void vk_crumbs_report_address(uint64_t address);
 // window on first use. A minimised window or a lost swapchain skips the frame. Calls serialise on an internal lock.
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 // vk_present_image split in two: vk_present_blit submits the blit and leaves the present waiting, vk_present_flip
-// queues it. The next blit or a swapchain rebuild queues a waiting present first.
+// queues it. The ticketed variant lets present_main submit frame N+1 while flip_main paces and presents frame N.
+typedef struct {
+    int ok;
+    uint32_t sc_idx;
+    uint64_t sc_gen;
+    uint64_t pid;
+    int fg_ready;
+    int fg_prev;
+    int fg_cur;
+} VkPresentTicket;
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                            uint64_t pid, VkPresentTicket *out);
+void vk_present_flip_ticket(const VkPresentTicket *t);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
@@ -149,6 +161,7 @@ void vk_fsr_release(void);   // before the device goes away
 int vk_fg_active_multiplier(void);
 int vk_fg_history_ready(void);
 int vk_present_fg_frame(float alpha);
+int vk_present_fg_frame_ticket(float alpha, const VkPresentTicket *t);
 void vk_reflex_submit_frame(uint64_t id);   // this thread's submissions belong to frame id (0: the game's current one)
 uint64_t vk_reflex_submit_id(void);
 void vk_reflex_present_frame(uint64_t id);  // the present thread, before the blit of frame id

@@ -1,5 +1,26 @@
 ﻿# Changelog
 
+## SteelTemple WildWinds 0.1.1 — Decoupled Frame Pacing, 2x–6x FG & Zero-Flicker Transitions
+
+Focused stability and frame-pacing release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`) eliminating gameplay micro-stutter, Frame Generation cadence drift, and cold-cache menu/window transition flickers.
+
+### Frame Pacing & Frame Generation
+
+- **Decoupled 2-Stage Blit & Display Flip Pacer:** Split Vulkan swapchain presentation into an immediate blit worker (`present_main`) and a dedicated display pacer/flip thread (`flip_main`) backed by a 4-slot optical-flow history ring (`FG.hist[4]`). Holding presents to the exact `16.667 ms` vblank grid no longer blocks `vk_present_drain()`, works cleanly alongside NVIDIA Reflex Boost + Mailbox, and drops steady 4K Hateno Village frame-to-frame jitter from `3.430 ms` to `0.000 ms` (raising steady `1% low` from `18.5 fps` to `59.98 fps`).
+- **Vsync-Locked NVN Acquire Pacing:** Phase-locked `o->pace` to `gfx_vsync_time_ns()` and released `o->avail` 1.0 ms ahead of vblank to eliminate 33–37 ms double-sleep stutter beats.
+- **Evenly-Paced 2x–6x Optical-Flow Frame Generation:** Interleaved `2x`–`6x` interpolated frames cleanly across the full frame interval with `0.108 ms` steady jitter at 4K (`3x` = 180 FPS output) and `0` Vulkan validation errors.
+
+### Visual Stability & Transitions
+
+- **Eliminated Cold-Cache Menu & Window Transition Flickers:** Updated default async pipeline compile policy to `pipe_skip = any` (50 ms frame budget for full-screen lighting/UI quads and first-frame depth-only shadow passes after a menu gap) and enforced unconditional color-vs-depth aspect checks in `vk_texture.c` `slot_resolve()`. Eliminated bright-red vertical flash frames and 1-frame shadow flickers when opening/closing Inventory (`+`) and Sheikah Slate Map (`-`) even on a cold pipeline cache (`0` skipped draws).
+
+### Install & Update
+
+- **In-place Update (Recommended):** Open **WildWindsLauncher** and use the built-in GitHub updater (or extract `SteelTemple-WildWinds-0.1.1-Update.zip` over your install folder) — your `botw.exe`, saves, `botw.ini`, DLC packs, and mods are preserved, and `WildWindsLauncher` automatically relinks `botw.exe` against the updated `0.1.1` runtime library.
+- **New Install:** Run `SteelTemple-WildWinds-0.1.1-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-WildWinds-0.1.1-Portable-StandAlone.zip`.
+
+---
+
 ## SteelTemple WildWinds 0.1.0 — Initial Pure-Rust Release
 
 First public release of **SteelTemple WildWinds**, bringing *The Legend of Zelda: Breath of the Wild — Nintendo Switch 2 Edition* (`v1.9.0`, Title ID `04007EF00011E001`) natively to Windows PC on the **100% Pure-Rust** toolchain — zero Python runtime, zero `.py` scripts, and zero `.NET` dependencies.

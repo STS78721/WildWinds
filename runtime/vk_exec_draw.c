@@ -3539,7 +3539,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         wait_ms = (uint32_t)(oneshot_left_ns / 1000000);
         if (wait_ms > ONESHOT_WAIT_MS) wait_ms = ONESHOT_WAIT_MS;
         if (wait_ms) ot0 = kern_now_ns();
-    } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) {
+    } else if (skip < 2 &&
+               ((count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) ||
+                (!ex->pass_ncolor && ex->depth.image && !vk_exec_targets_recent(ex, 0)))) {
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         if (f != wait_frame) wait_frame = f, wait_left_ns = 50000000;
         wait_ms = (uint32_t)(wait_left_ns / 1000000);
