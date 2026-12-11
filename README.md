@@ -12,7 +12,7 @@
 [![Pure Rust](https://img.shields.io/badge/pipeline-Pure%20Rust%20%28Zero%20Python%20%C2%B7%20Zero%20.NET%29-DEA584?style=for-the-badge&logo=rust&logoColor=black)](#-pure-rust-pipeline)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-pure-rust-pipeline)
 [![Edition](https://img.shields.io/badge/Switch%202%20Edition-v1.9.0-2CE6FF?style=for-the-badge&labelColor=0B151B)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.1.2-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.1.2)
+[![Release](https://img.shields.io/badge/release-0.1.3-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.1.3)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](#-credits--licence)
 
 **[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-012)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/WildWinds/issues)**
@@ -25,7 +25,7 @@
 > **No game files are included.** You need your own legally dumped copy of **The Legend of Zelda: Breath of the Wild — Nintendo Switch 2 Edition (`v1.9.0`, Title ID `04007EF00011E001`)** as either a `.nup` container or extracted `ExeFS` and `RomFS` folders. This repository contains only the recompiler, native runtime, launcher, and setup wizard.
 
 > [!NOTE]
-> **What's New in `0.1.2`:** Automatic **Vulkan 1.4 Fast-Path** (`hostImageCopy` direct CPU-to-VRAM tiled texture uploads and zero-submit VRAM-to-CPU readbacks, `maintenance5` inline shader modules, `maintenance6`, and zero-copy `indexTypeUint8` byte index buffers) — cutting heavy Hyrule world-load texture-upload spikes by **51%** (`121.2 ms -> 59.3 ms`), lifting Hateno `1% low` FPS by **+11.1%**, cutting `>50 ms` frames by **31%**, and trimming VRAM by ~63 MiB with `0` validation errors and automatic Vulkan 1.3 fallback. Also introduces **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support** for older non-AVX2 processors. If you spot any issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
+> **What's New in `0.1.3`:** Hotfix for possible frame-rate drops on discrete GPUs (VRAM-to-CPU readbacks now use the GPU copy engine on desktop cards). Builds on the automatic **Vulkan 1.4 Fast-Path** (`hostImageCopy` direct CPU-to-VRAM tiled texture uploads and zero-submit VRAM-to-CPU readbacks, `maintenance5` inline shader modules, `maintenance6`, and zero-copy `indexTypeUint8` byte index buffers) — cutting heavy Hyrule world-load texture-upload spikes by **51%** (`121.2 ms -> 59.3 ms`), lifting Hateno `1% low` FPS by **+11.1%**, cutting `>50 ms` frames by **31%**, and trimming VRAM by ~63 MiB with `0` validation errors and automatic Vulkan 1.3 fallback. Also introduces **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support** for older non-AVX2 processors. If you spot any issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
 
 > [!TIP]
 > **Clean Zero-Config Defaults:** SteelTemple WildWinds ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off, `60 FPS` pacing, flicker-free async GPL compilation (`pipe_skip = any`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4 / 4.5, Intel XeSS, Frame Generation, shadows, and controls anytime inside **WildWindsLauncher** or the in-game `F1` menu.
@@ -89,11 +89,11 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 </tr>
 </table>
 
-## 📊 Status (`0.1.2`)
+## 📊 Status (`0.1.3`)
 
 | Area | State |
 |---|---|
-| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.1.2`) |
+| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.1.3`) |
 | Automatic Vulkan 1.4 fast-path (`hostImageCopy` upload/readback, `maintenance5/6`, `indexTypeUint8`) | ✅ Working (`0` validation errors, auto-fallback to Vulkan 1.3) |
 | Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU support | ✅ Working |
 | Boot, menus, Great Plateau, Hateno Village & Hyrule 3D gameplay (decoupled locked 60 FPS) | ✅ Playable |
@@ -106,12 +106,12 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 
 ## 🚀 Quick start
 
-**1. Install SteelTemple WildWinds (`0.1.2`)**
+**1. Install SteelTemple WildWinds (`0.1.3`)**
 
-Download **`0.1.2`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.1.2)**:
-- **Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.1.2-Full-Setup-Wizard.exe`** (no administrator rights required).
-- **Portable:** Extract **`SteelTemple-WildWinds-0.1.2-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
-- **Update from `0.1.0` / `0.1.1`:** Use **WildWindsLauncher**'s built-in updater or extract **`SteelTemple-WildWinds-0.1.2-Update.zip`** over your install folder, then click **Update & Relink v0.1.2** to link the updated Vulkan 1.4 & SSE4.2 runtime (saves, DLC, mods, and `botw.ini` stay untouched).
+Download **`0.1.3`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.1.3)**:
+- **Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.1.3-Full-Setup-Wizard.exe`** (no administrator rights required).
+- **Portable:** Extract **`SteelTemple-WildWinds-0.1.3-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
+- **Update from `0.1.0` / `0.1.1`:** Use **WildWindsLauncher**'s built-in updater or extract **`SteelTemple-WildWinds-0.1.3-Update.zip`** over your install folder, then click **Update & Relink v0.1.3** to link the updated Vulkan 1.4 & SSE4.2 runtime (saves, DLC, mods, and `botw.ini` stay untouched).
 
 **2. Set up from your Switch 2 Edition `v1.9.0` dump**
 

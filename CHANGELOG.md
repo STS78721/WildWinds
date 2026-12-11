@@ -1,5 +1,22 @@
 # Changelog
 
+## SteelTemple WildWinds 0.1.3 — Discrete GPU Performance Hotfix
+
+Quick hotfix for the Vulkan 1.4 fast path introduced in `0.1.2`.
+
+### Fixes
+
+- **Fixed possible frame-rate drops on discrete graphics cards:** The direct VRAM-to-CPU texture readback path (`vkCopyImageToMemory`) reads video memory over PCIe at uncached speed. On desktop NVIDIA, AMD and Intel Arc cards this could stall rendering when the game reads larger textures back. On discrete GPUs these readbacks now go through the GPU's copy engine again; integrated GPUs keep the direct path.
+- **All other Vulkan 1.4 gains stay active:** direct CPU-to-VRAM texture uploads (`hostImageCopy`, including the ~51% smaller world-load upload spikes), inline shader modules (`maintenance5`), `maintenance6` and zero-copy byte index buffers (`indexTypeUint8`).
+- Override for testing: `TOTK_VK14_HOST_READBACK=1` (force on) or `=0` (force off).
+
+### Install & Update
+
+- **In-place update (recommended):** Use **WildWindsLauncher**'s built-in updater (or extract `SteelTemple-WildWinds-0.1.3-Update.zip` over your install), then **Update & Relink v0.1.3**. Saves, `botw.ini`, DLC packs and mods are kept.
+- **New install:** Run `SteelTemple-WildWinds-0.1.3-Full-Setup-Wizard.exe` or extract `SteelTemple-WildWinds-0.1.3-Portable-StandAlone.zip`.
+
+---
+
 ## SteelTemple WildWinds 0.1.2 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
 
 Performance and hardware-reach release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`) adding an automatic **Vulkan 1.4 fast-path** that cuts heavy Hyrule streaming upload spikes in half, alongside **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU compatibility**.

@@ -474,7 +474,12 @@ static int create_device(void) {
         }
         if (!general_dst || !g_vk.copy_memory_to_image || !g_vk.transition_image_layout)
             g_vk.has_host_image_copy = 0;
-        if (g_vk.has_host_image_copy && general_src && g_vk.copy_image_to_memory)
+        // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
+        // but uncached PCIe reads on discrete GPUs stall on multi-MiB readbacks.
+        int rb_want = (hp2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        const char *rb_env = getenv("TOTK_VK14_HOST_READBACK");
+        if (rb_env && *rb_env) rb_want = (*rb_env != '0');
+        if (g_vk.has_host_image_copy && general_src && g_vk.copy_image_to_memory && rb_want)
             g_vk.has_host_image_copy_src = 1;
     }
     rt_log("vk: Vulkan %u.%u %s (maintenance5=%d, maintenance6=%d, host_image_copy=%d, host_readback=%d, index_type_uint8=%d)",
