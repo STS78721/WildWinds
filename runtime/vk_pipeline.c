@@ -103,8 +103,13 @@ static struct {
     PFN_vkCmdSetColorWriteMaskEXT set_wmask;
     PFN_vkCmdSetAlphaToCoverageEnableEXT set_a2c;
     char cache_path[PLAT_PATH_MAX * 2];
+    int skip_cache_save;               // skip vkGetPipelineCacheData (Intel driver safety or PIPELINE_CACHE=off)
     VkPipeStats stats;
 } P = {.lock = PLAT_MUTEX_INIT};
+
+// Reader-writer guard around P.cache: pipeline workers hold shared (concurrent compiles stay lock-free against each
+// other), while vkGetPipelineCacheData / vkDestroyPipelineCache hold exclusive (prevents driver races on Intel Arc).
+static PlatMutex cache_rw = PLAT_MUTEX_INIT;
 
 typedef struct Layout {
     struct Layout *next;
@@ -151,11 +156,26 @@ static uint64_t key_hash(const void *k, size_t n) { return nvn_hm_hash(k, (uint3
 
 // The cache file lives next to totk.exe, so every build dir (the main build and each private fork) has its own:
 // forks that shared build\v121's cache broke each other's runs (2026-10-22).
-static void cache_path_init(void) {
+static void cache_path_init(const VkCtx *c) {
+    P.skip_cache_save = 0;
     const char *cfg_path = cfg_get("TOTK_PIPELINE_CACHE");
-    if (cfg_path && *cfg_path && strlen(cfg_path) < sizeof P.cache_path) {
-        strcpy(P.cache_path, cfg_path);
-        return;
+    if (cfg_path && *cfg_path) {
+        if (!strcmp(cfg_path, "0") || !strcmp(cfg_path, "off") || !strcmp(cfg_path, "none")) {
+            P.cache_path[0] = 0;
+            P.skip_cache_save = 1;
+            rt_log("vk_pipeline: disk pipeline cache disabled (PIPELINE_CACHE=%s)", cfg_path);
+            return;
+        }
+        if (strlen(cfg_path) < sizeof P.cache_path) {
+            strcpy(P.cache_path, cfg_path);
+            return;
+        }
+    }
+    if (c && c->gpu_is_intel) {
+        // Intel Windows Vulkan drivers (igvk64.dll) can access-violate inside vkGetPipelineCacheData when
+        // serializing GPL/compute pipeline caches, and Intel already maintains its own on-disk shader cache.
+        P.skip_cache_save = 1;
+        rt_log("vk_pipeline: Intel Vulkan driver detected; using driver disk cache (skipping vkGetPipelineCacheData)");
     }
     P.cache_path[0] = 0;
     char exe[PLAT_PATH_MAX * 2];
@@ -169,10 +189,10 @@ static void cache_path_init(void) {
 
 // Cache data whose header names another device or driver is dropped before Vulkan sees it.
 static void cache_load(VkCtx *c) {
-    cache_path_init();
+    cache_path_init(c);
     void *data = NULL;
     size_t size = 0;
-    FILE *f = P.cache_path[0] ? fopen(P.cache_path, "rb") : NULL;
+    FILE *f = (!P.skip_cache_save && P.cache_path[0]) ? fopen(P.cache_path, "rb") : NULL;
     if (f) {
         fseek(f, 0, SEEK_END);
         long len = ftell(f);
@@ -1500,7 +1520,35 @@ static uint32_t *spirv_fmz(const uint32_t *w, uint64_t n, int mode, uint64_t *ou
     return o;
 }
 
-static VkShaderModule make_module_linked(const GfxShader *src, const uint32_t *w, uint64_t words, int geometry_chain) {
+typedef struct {
+    VkShaderModule handle;
+    VkShaderModuleCreateInfo ci;
+    uint32_t *owned;
+    int ok;
+} PipeMod;
+
+static void pipe_mod_attach(PipeMod *pm, VkPipelineShaderStageCreateInfo *st) {
+    if (pm->handle) {
+        st->module = pm->handle;
+    } else if (pm->ok) {
+        st->module = VK_NULL_HANDLE;
+        pm->ci.pNext = st->pNext;
+        st->pNext = &pm->ci;
+    }
+}
+
+static void pipe_mod_free(PipeMod *pm) {
+    if (pm->handle) {
+        vkDestroyShaderModule(P.device, pm->handle, NULL);
+        pm->handle = VK_NULL_HANDLE;
+    }
+    free(pm->owned);
+    pm->owned = NULL;
+    pm->ok = 0;
+}
+
+static PipeMod make_stage_mod_linked(const GfxShader *src, const uint32_t *w, uint64_t words, int geometry_chain) {
+    PipeMod pm = {0};
     uint64_t fixed_n = 0;
     uint32_t *fixed = geometry_chain ? spirv_fixup_linked(w, words, &fixed_n, 1) : spirv_fixup(w, words, &fixed_n);
     if (fixed) w = fixed, words = fixed_n;
@@ -1554,17 +1602,38 @@ static VkShaderModule make_module_linked(const GfxShader *src, const uint32_t *w
     uint64_t ov_n = 0;
     uint32_t *ov = spv_override(w, words, &ov_n);
     if (ov) w = ov, words = ov_n;
-    VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)words * 4, .pCode = w};
-    VkShaderModule m = VK_NULL_HANDLE;
-    VkResult r = vkCreateShaderModule(P.device, &ci, NULL, &m);
+    if (vk_ctx()->has_maintenance5) {
+        uint32_t *kept = NULL;
+        if (w == ov) { kept = ov; ov = NULL; }
+        else if (w == fmz) { kept = fmz; fmz = NULL; }
+        else if (w == fixed) { kept = fixed; fixed = NULL; }
+        else {
+            kept = malloc((size_t)words * 4);
+            if (kept) memcpy(kept, w, (size_t)words * 4);
+        }
+        if (kept) {
+            pm.owned = kept;
+            pm.ci = (VkShaderModuleCreateInfo){.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                               .codeSize = (size_t)words * 4, .pCode = kept};
+            pm.ok = 1;
+            LOG_ONCE("vk14: maintenance5 inline shader modules active (zero vkCreateShaderModule churn)");
+        }
+    } else {
+        VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)words * 4, .pCode = w};
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(P.device, &ci, NULL, &m) == VK_SUCCESS) {
+            pm.handle = m;
+            pm.ok = 1;
+        }
+    }
     free(ov);
     free(fmz);
     free(fixed);
-    return r == VK_SUCCESS ? m : VK_NULL_HANDLE;
+    return pm;
 }
 
-static VkShaderModule make_module(const GfxShader *src, const uint32_t *w, uint64_t words) {
-    return make_module_linked(src, w, words, 0);
+static PipeMod make_stage_mod(const GfxShader *src, const uint32_t *w, uint64_t words) {
+    return make_stage_mod_linked(src, w, words, 0);
 }
 
 // Experimental GS accepts a deliberately bounded interface: unpacked 32-bit
@@ -2547,7 +2616,7 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     int has_tess = s->tcs || s->tes;
     if ((s->gs || has_tess) && l->set1) return VK_NULL_HANDLE;
     if (s->gs && (!k->geometry_input || k->geometry_input > GFX_GEOMETRY_TRIANGLES_ADJACENCY)) return VK_NULL_HANDLE;
-    VkShaderModule vm = VK_NULL_HANDLE, tm = VK_NULL_HANDLE, em = VK_NULL_HANDLE, gm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    PipeMod vm = {0}, tm = {0}, em = {0}, gm = {0}, fm = {0};
     uint64_t vw, fw;
     const uint32_t *vcode = gfx_shader_spirv(s->vs, &vw);
     uint32_t *vpatched = NULL, *fpatched = NULL;
@@ -2611,14 +2680,14 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
             fcode = fpatched = r;
         }
         // A bound colour target outside the shader's output map gets write mask 0 (target_wmask)
-        if (fcode) fm = make_module(s->fs, fcode, fw);
+        if (fcode) fm = make_stage_mod(s->fs, fcode, fw);
     }
     uint32_t off = binding_span(s->vs) - 1;
     if (s->tcs) {
         uint64_t tw = 0;
         const uint32_t *tcode = gfx_shader_spirv(s->tcs, &tw);
         uint32_t *patched = off && tcode ? spirv_rebind(tcode, tw, off) : NULL;
-        if (tcode && (!off || patched)) tm = make_module(s->tcs, patched ? patched : tcode, tw);
+        if (tcode && (!off || patched)) tm = make_stage_mod(s->tcs, patched ? patched : tcode, tw);
         free(patched);
         off += binding_span(s->tcs) - 1;
     }
@@ -2626,7 +2695,7 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
         uint64_t ew = 0;
         const uint32_t *ecode = gfx_shader_spirv(s->tes, &ew);
         uint32_t *patched = off && ecode ? spirv_rebind(ecode, ew, off) : NULL;
-        if (ecode && (!off || patched)) em = make_module(s->tes, patched ? patched : ecode, ew);
+        if (ecode && (!off || patched)) em = make_stage_mod(s->tes, patched ? patched : ecode, ew);
         free(patched);
         off += binding_span(s->tes) - 1;
     }
@@ -2647,28 +2716,29 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
             if (gfwd) gcode = gfwd, gw = gw2;
         }
         patched = off && gcode ? spirv_rebind(gcode, gw, off) : NULL;
-        if (gcode && (!off || patched)) gm = make_module(s->gs, patched ? patched : gcode, gw);
+        if (gcode && (!off || patched)) gm = make_stage_mod(s->gs, patched ? patched : gcode, gw);
         free(gfwd), free(patched);
     }
     // Only a VS linked to GS uses the GS-chain dead-distance declaration policy.
     // Plain VS/FS modules retain their original fixup path and uploaded bytes.
-    vm = make_module_linked(s->vs, vcode, vw, s->gs != NULL);
+    vm = make_stage_mod_linked(s->vs, vcode, vw, s->gs != NULL);
     free(vpatched), free(fpatched);
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (!vm || (s->tcs && !tm) || (s->tes && !em) || (s->gs && !gm) || (s->fs && !fm)) goto out;
+    if (!vm.ok || (s->tcs && !tm.ok) || (s->tes && !em.ok) || (s->gs && !gm.ok) || (s->fs && !fm.ok)) goto out;
 
     VkPipelineShaderStageCreateInfo stages[5];
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq[5];
     const GfxShader *shaders[5] = {s->vs, s->tcs, s->tes, s->gs, s->fs};
-    VkShaderModule modules[5] = {vm, tm, em, gm, fm};
+    PipeMod *modules[5] = {&vm, &tm, &em, &gm, &fm};
     uint32_t stage_count = 0;
     for (int i = 0; i < 5; i++) if (shaders[i]) {
         VkPipelineShaderStageCreateInfo *st = &stages[stage_count];
         *st = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = stage_bit(gfx_shader_stage(shaders[i])), .module = modules[i], .pName = "main"};
+            .stage = stage_bit(gfx_shader_stage(shaders[i])), .pName = "main"};
         uint64_t sw = 0;
         const uint32_t *scode = gfx_shader_spirv(shaders[i], &sw);
         pin_subgroup32(st, &rq[stage_count], scode, sw);
+        pipe_mod_attach(modules[i], st);
         stage_count++;
     }
     VkVertexInputAttributeDescription va[32];
@@ -2740,7 +2810,9 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     pi.flags |= vk_pipeline_capture_flags();
     uint64_t p0 = perf_begin();
+    plat_mutex_lock_shared(&cache_rw);
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: vkCreateGraphicsPipelines failed (%d)", (int)r);
@@ -2749,11 +2821,11 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
         perf_count(PERF_CNT_PIPE_BUILT);
     }
 out:
-    if (vm) vkDestroyShaderModule(P.device, vm, NULL);
-    if (tm) vkDestroyShaderModule(P.device, tm, NULL);
-    if (em) vkDestroyShaderModule(P.device, em, NULL);
-    if (gm) vkDestroyShaderModule(P.device, gm, NULL);
-    if (fm) vkDestroyShaderModule(P.device, fm, NULL);
+    pipe_mod_free(&vm);
+    pipe_mod_free(&tm);
+    pipe_mod_free(&em);
+    pipe_mod_free(&gm);
+    pipe_mod_free(&fm);
     return pipe;
 }
 
@@ -2808,7 +2880,7 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri,
                                        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | vk_pipeline_capture_flags(),
                                        .pDynamicState = &dy};
-    VkShaderModule m = VK_NULL_HANDLE;
+    PipeMod m = {0};
     VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq;
     VkVertexInputAttributeDescription va[32];
@@ -2855,9 +2927,10 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         sw = vw;
         if (pk->missing && (patched = spirv_add_outputs(vcode, vw, pk->missing, pk->fin, &n2))) vcode = patched, vw = n2;
         else if (pk->missing) LOG_ONCE("vk_pipeline: cannot add missing vertex outputs (mask %#x)", pk->missing);
-        if (!(m = make_module(s->vs, vcode, vw))) goto out;
-        st.stage = VK_SHADER_STAGE_VERTEX_BIT, st.module = m;
+        if (!(m = make_stage_mod(s->vs, vcode, vw)).ok) goto out;
+        st.stage = VK_SHADER_STAGE_VERTEX_BIT;
         pin_subgroup32(&st, &rq, scode, sw);
+        pipe_mod_attach(&m, &st);
         pi.stageCount = 1, pi.pStages = &st, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
         pi.layout = lay;
     } else if (kind == LIB_FS) {
@@ -2876,9 +2949,10 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
             }
             patched = fcode ? spirv_set(fcode, fw, 1) : NULL;
             free(d), free(at);
-            if (!patched || !(m = make_module(s->fs, patched, fw))) goto out;
-            st.stage = VK_SHADER_STAGE_FRAGMENT_BIT, st.module = m;
+            if (!patched || !(m = make_stage_mod(s->fs, patched, fw)).ok) goto out;
+            st.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             pin_subgroup32(&st, &rq, scode, sw);
+            pipe_mod_attach(&m, &st);
             pi.stageCount = 1, pi.pStages = &st;
         }
         pi.pMultisampleState = &ms, pi.pDepthStencilState = &ds;
@@ -2899,9 +2973,12 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         ri.depthAttachmentFormat = (VkFormat)k->depth, ri.stencilAttachmentFormat = (VkFormat)k->stencil;
         pi.pColorBlendState = &cb, pi.pMultisampleState = &ms;
     }
-    if (vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    plat_mutex_lock_shared(&cache_rw);
+    VkResult lr = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
+    if (lr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
 out:
-    if (m) vkDestroyShaderModule(P.device, m, NULL);
+    pipe_mod_free(&m);
     free(patched);
     return pipe;
 }
@@ -3949,18 +4026,22 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
                      from_b, to_b, P.smem_limit);
         code = clamped, words = cw;
     }
-    VkShaderModule m = make_module(cs, code, words);
+    PipeMod m = make_stage_mod(cs, code, words);
     free(clamped);
-    if (!m) return VK_NULL_HANDLE;
+    if (!m.ok) return VK_NULL_HANDLE;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"},
                                       .flags = vk_pipeline_capture_flags(), .layout = l->layout};
     pin_subgroup32(&ci.stage, &rqc, code, words);
+    pipe_mod_attach(&m, &ci.stage);
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
-    vkDestroyShaderModule(P.device, m, NULL);
+    plat_mutex_lock_shared(&cache_rw);
+    VkResult cr = vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
+    if (cr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    pipe_mod_free(&m);
     return pipe;
 }
 
@@ -4500,20 +4581,21 @@ void vk_pipeline_save(void) {
                    (unsigned long long)P.g.pre_used[LIB_FS], (unsigned long long)LB.cs_draw);
     }
     gfx_shader_record_flush(1);
-    if (!P.ready || !P.cache || !P.cache_path[0]) return;
-    // Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy and the file write (about
-    // 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each 20 s autosave.
+    if (!P.ready || !P.cache || !P.cache_path[0] || P.skip_cache_save) return;
+    // Hold cache_rw exclusively only during vkGetPipelineCacheData (copy to memory) so pipeline workers never race
+    // driver cache serialization (e.g. Intel Arc igvk64.dll), then release before writing to disk.
     plat_mutex_lock(&save_lock);
-    if (!P.cache) {   // vk_pipeline_shutdown destroyed it
-        plat_mutex_unlock(&save_lock);
-        return;
-    }
+    plat_mutex_lock(&cache_rw);
     size_t size = 0;
     void *data = NULL;
-    if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
+    int got = 0;
+    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
         vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        got = 1;
     }
+    plat_mutex_unlock(&cache_rw);
+    if (got && !plat_file_write_atomic(P.cache_path, data, size))
+        rt_log("vk_pipeline: cannot write %s", P.cache_path);
     free(data);
     plat_mutex_unlock(&save_lock);
 }
@@ -4524,6 +4606,7 @@ static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
+    if (!last_ms) last_ms = now;   // wait a full 20 s interval instead of firing 500 ms into boot prebuild
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
     gfx_shader_record_flush(0);
     if (now - last_ms < 20000) return;
@@ -4584,8 +4667,10 @@ void vk_pipeline_shutdown(void) {
         layouts[i] = NULL;
     }
     plat_mutex_lock(&save_lock);   // not while the autosave thread copies it
+    plat_mutex_lock(&cache_rw);
     if (P.cache) vkDestroyPipelineCache(P.device, P.cache, NULL);
     P.cache = VK_NULL_HANDLE;
+    plat_mutex_unlock(&cache_rw);
     plat_mutex_unlock(&save_lock);
     memset(&P.stats, 0, sizeof P.stats);
     plat_xchg32(&P.ready, 0);

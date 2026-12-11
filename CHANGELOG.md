@@ -1,4 +1,29 @@
-﻿# Changelog
+# Changelog
+
+## SteelTemple WildWinds 0.1.2 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
+
+Performance and hardware-reach release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`) adding an automatic **Vulkan 1.4 fast-path** that cuts heavy Hyrule streaming upload spikes in half, alongside **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU compatibility**.
+
+### Highlights
+
+- **Automatic Vulkan 1.4 Fast-Path (Auto-Fallback to Vulkan 1.3):**
+  - Automatically negotiates `VK_API_VERSION_1_4` when supported by your loader and GPU driver, falling back cleanly to Vulkan 1.3 on older drivers (disable anytime via `TOTK_VK14=0`).
+  - **`hostImageCopy` Direct CPU-to-VRAM Texture Uploads:** Writes textures directly from host memory into GPU-tiled VRAM (`vkCopyMemoryToImage`) with zero-submit host layout transitions (`vkTransitionImageLayout`), cutting heavy Hyrule world-load upload spikes by **51%** (`121.2 ms -> 59.3 ms`), lifting Hateno Village `1% low` FPS by **+11.1%** (`22.5 -> 25.0 fps`), reducing `>50 ms` frame spikes by **31%**, and trimming VRAM usage by ~63 MiB.
+  - **`hostImageCopy` Zero-Submit VRAM-to-CPU Readbacks:** Reads back fence-completed GPU textures directly (`vkCopyImageToMemory`) without staging buffers or extra queue submits.
+  - **`maintenance5` Inline Shader Modules & `maintenance6`:** Eliminates `VkShaderModule` allocation/destruction churn across graphics, Graphics Pipeline Library, and compute pipeline creation.
+  - **Zero-Copy `indexTypeUint8` Byte Index Buffers:** Feeds 8-bit guest index buffers natively to Vulkan via `VK_INDEX_TYPE_UINT8`, skipping CPU widening copies.
+  - Verified with **0 Vulkan validation errors** under `TOTK_VK_VALIDATION=1` (`818` frames, `0` skipped draws).
+- **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support:**
+  - Shipped prebuilt runtime library (`libbotwrt.a`) now targets **`x86-64-v2` (SSE4.2)** (`0` AVX2/FMA/BMI2 instructions) so older non-AVX2 processors run without `STATUS_ILLEGAL_INSTRUCTION` crashes.
+  - `st-recomp.exe` automatically detects AVX2+FMA+BMI2+F16C at build time, compiling lifted game code at full `x86-64-v3` on modern CPUs and `x86-64-v2` on older CPUs (`ST_CPU_ARCH=v2|v3` overrideable).
+- **Clean Zero-Config Defaults:** No personal `.ini` settings, saves, shader caches, or game files are bundled.
+
+### Install & Update
+
+- **In-Place Update (Recommended):** Open **WildWindsLauncher** and use the built-in GitHub updater (or extract `SteelTemple-WildWinds-0.1.2-Update.zip` over your install folder), then click **Update & Relink v0.1.2** to link the updated Vulkan 1.4 & SSE4.2 runtime (saves, `botw.ini`, DLC packs, and mods are preserved).
+- **New Install:** Run `SteelTemple-WildWinds-0.1.2-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-WildWinds-0.1.2-Portable-StandAlone.zip`.
+
+---
 
 ## SteelTemple WildWinds 0.1.1 — Decoupled Frame Pacing, 2x–6x FG & Zero-Flicker Transitions
 
