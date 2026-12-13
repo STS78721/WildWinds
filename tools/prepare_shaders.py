@@ -247,8 +247,8 @@ def main():
 
     # Auto-detect target executable
     exe = None
-    for name in ('yatmb.exe', 'ff.exe', 'dkb.exe', 'mkw.exe', 'mtf.exe', 'totk.exe',
-                 'yatmb', 'ff', 'dkb', 'mkw', 'mtf', 'totk'):
+    for name in ('yatmb.exe', 'ff.exe', 'dkb.exe', 'mkw.exe', 'mtf.exe', 'totk.exe', 'botw.exe',
+                 'yatmb', 'ff', 'dkb', 'mkw', 'mtf', 'totk', 'botw'):
         cand = out / name
         if cand.is_file():
             exe = cand
@@ -266,6 +266,13 @@ def main():
 
     r = subprocess.run([str(exe), '--prepare-shaders'], cwd=str(out))
     print(f'{exe.name} --prepare-shaders: rc={r.returncode}; total {time.monotonic() - t0:.1f} s')
+    if r.returncode == 0 and (out / 'shader-cache').is_dir():
+        try:
+            import pack_shader_cache
+            n, new, skipped, sz = pack_shader_cache.pack(out / 'shader-cache', keep=False)
+            print(f'shader-cache.pack: {n} files, {sz / 2**20:.1f} MiB ({new} loose files folded in)', flush=True)
+        except Exception as e:
+            print(f'Note: pack_shader_cache skipped ({e})', flush=True)
     return r.returncode
 
 

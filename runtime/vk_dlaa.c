@@ -15,7 +15,9 @@
 #include "vk_dlaa.h"
 #include "vk_exec.h"
 #include "vk_fg.h"
+#include "vk_fsr4.h"
 #include "vk_rec.h"
+#include "vk_xess.h"
 #include "dlaa_mv_spv.h"
 #include "dlaa_mask_spv.h"
 
@@ -326,7 +328,7 @@ const char *vk_dlss_nr_version_str(void) { return NR.ver; }
 static struct {
     VkExecTarget color, depth;
     int armed, done, gbuf;
-    uint32_t gbuf_w;
+    uint32_t gbuf_w, gbuf_h;
     VkImage nodepth;
     int ended, up;
     struct Size {
@@ -367,6 +369,7 @@ static struct {
     uint64_t mv_frames, mv_none, masked;
     uint64_t why[3];
     int on;
+    int backend; // 0=off, 1=DLSS, 2=FSR4, 3=FSR3, 4=XeSS
     int preset_dirty;
     char preset_cfg[32];
     VkExecTarget ids;
@@ -381,7 +384,17 @@ VkImageView vk_dlaa_swap_view;
 
 #define DLSS_SIZES (sizeof D.sizes / sizeof D.sizes[0])
 
-static int dl_active(void) { return N.available && !D.failed && D.on; }
+static int wanted_temporal_backend(void) {
+    const char *up = cfg_value("TOTK_UPSCALER");
+    if (!up) return 0;
+    if (!strcmp(up, "dlss") || (!strcmp(up, "off") && cfg_bool("TOTK_DLAA"))) return N.available ? 1 : 0;
+    if (!strcmp(up, "fsr4")) return 2;
+    if (!strcmp(up, "fsr3")) return 3;
+    if (!strcmp(up, "xess")) return vk_xess_available() ? 4 : 0;
+    return 0;
+}
+
+static int dl_active(void) { return D.backend != 0 && !D.failed && D.on; }
 
 static void dl_fail(const char *what, NgxResult r) {
     rt_log("dlaa: %s failed (%08x): DLAA/DLSS off for this run", what, (unsigned)r);
@@ -587,15 +600,16 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         return 0;
     }
     const float *cr = (const float *)vk_usnap_bytes(D.cam_addr + 48, 64);
-    double cur_vp[16], m[16], ci[16];
+    double cur_vp[16], prev_vp[16], m[16], ci[16];
     int have_m = 0;
     if (cr) {
         for (int i = 0; i < 16; i++) cur_vp[i] = cr[i];
         if (D.cam_prev_ok && inv4(cur_vp, ci)) {
+            memcpy(prev_vp, D.cam_prev, sizeof prev_vp);
             for (int r = 0; r < 4; r++)
                 for (int k = 0; k < 4; k++) {
                     double v = 0;
-                    for (int j = 0; j < 4; j++) v += D.cam_prev[r * 4 + j] * ci[j * 4 + k];
+                    for (int j = 0; j < 4; j++) v += prev_vp[r * 4 + j] * ci[j * 4 + k];
                     m[r * 4 + k] = v;
                 }
             have_m = 1;
@@ -608,6 +622,35 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     D.cam_slot ^= 1, D.cam_prev_ok = cr != NULL;
     if (cr) memcpy(D.cam_prev, cur_vp, sizeof cur_vp);
     if (!had_prev || !have_m) {
+        e->chars_ok = 0;
+        return 0;
+    }
+    // Near-plane-invariant scene-cut detection. Comparing clip-space m[10] against 1.0 fails during normal walking
+    // because m[10] = 1 + (A/B)*dz ≈ 1 + dz/(2*near) diverges past 0.35 at normal running speed (~0.08 m/frame) and
+    // across dynamic near-plane adjustments, falsely resetting DLSS + AutoExposure every frame. Instead, reject only
+    // non-finite matrices, >~35°/FOV view-direction snaps at far depth (z_ndc=0.99), or >15 m single-frame teleports
+    // measured from world-space eye position (column 2 of inv(VP) / [3,2]).
+    int cam_cut = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!isfinite(m[i])) { cam_cut = 1; break; }
+    }
+    if (!cam_cut) {
+        double cx = m[2] * 0.99 + m[3], cy = m[6] * 0.99 + m[7], cw = m[14] * 0.99 + m[15];
+        if (cw <= 0.15 || fabs(cx / cw) > 0.85 || fabs(cy / cw) > 0.85 ||
+            fabs(m[0] - 1.0) > 0.50 || fabs(m[5] - 1.0) > 0.50) {
+            cam_cut = 1;
+        } else {
+            double pi[16];
+            if (inv4(prev_vp, pi) && fabs(ci[14]) > 1e-12 && fabs(pi[14]) > 1e-12) {
+                double dx = ci[2] / ci[14] - pi[2] / pi[14];
+                double dy = ci[6] / ci[14] - pi[6] / pi[14];
+                double dz = ci[10] / ci[14] - pi[10] / pi[14];
+                if (dx * dx + dy * dy + dz * dz > 15.0 * 15.0) cam_cut = 1;
+            }
+        }
+    }
+    if (cam_cut) {
+        D.reset = 1;
         e->chars_ok = 0;
         return 0;
     }
@@ -827,6 +870,9 @@ void vk_dlaa_draw(VkExec *ex) {
     const VkExecTarget *z = &ex->depth;
     if (!z->image || z->width < DLAA_SCENE_MIN_W || z->format != VK_FORMAT_D32_SFLOAT) return;
     if (D.jdepth && z->image != D.jdepth) return;
+    // Prefer the main G-buffer pass's camera block; once captured, do not let later particle/XLU passes
+    // with shifted near-planes overwrite D.cam_addr.
+    if (D.cam_addr && ex->pass_ncolor < 3) return;
     const p_bind_buf *b = &ex->ubo[0][1];   // TotK: constant bank c4 (0x940-byte scene camera block)
     if (b->size == 0x940 && b->addr) {
         D.cam_addr = b->addr, D.cam_size = 0x940;
@@ -957,11 +1003,12 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     struct Size *e = size_for(cb, w, h, ow, oh);
     if (!e) return dl_fail("work image creation", 0);
     if (e != D.last) D.reset = 1, D.why[0]++, e->chars_ok = 0;
-    if (!D.params && !NGX_OK(N.alloc_params(&D.params))) return dl_fail("parameter allocation", 0);
-    NgxParam *p = D.params;
     VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT,
                                          z->level, z->base_layer, 1, 0);
-    int is_nr = cfg_bool("TOTK_DLSS_NR");
+    VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                                         t->level, t->base_layer, 1, 0);
+    if (!zv || !cv) return;
+    int is_nr = (D.backend == 1) && cfg_bool("TOTK_DLSS_NR");
     float jx = (D.jit_used && !is_nr) ? D.ux : 0.0f, jy = (D.jit_used && !is_nr) ? D.uy : 0.0f;
     static int no_mv = -1;
     if (no_mv < 0) no_mv = !rt_knob("DLAA_MV", "1");
@@ -973,168 +1020,198 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         full_barrier(cb);
         if (!no_mv) D.reset = 1, D.why[1]++;
     }
-    VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
-                                         t->level, t->base_layer, 1, 0);
-    struct Snap *mk = D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;
-    // Drain the recorder thread before NGX writes directly into cb.
+    struct Snap *mk = (D.backend == 1 && D.mv_samp) ? mask_pass(cb, cv, w, h) : NULL;
+    // Drain the recorder thread before NGX / FSR 4 / XeSS writes directly into cb.
     rec_drain();
 
-    static char last_nr_preset[16] = "";
-    const char *nr_p = cfg_value("TOTK_DLSS_NR_PRESET");
-    if (is_nr != D.last_is_nr || strcmp(nr_p, last_nr_preset)) {
-        snprintf(last_nr_preset, sizeof last_nr_preset, "%s", nr_p);
-        if (e->feat && N.release) N.release(e->feat), e->feat = NULL;
-        if (e->nr_feat && NR.release) NR.release(e->nr_feat), e->nr_feat = NULL;
-        D.last_is_nr = is_nr;
-        D.failed = 0;
-    }
-    if (is_nr && NR.loaded && NR.inited && !e->nr_feat) {
-        int nr_preset_id = !strcmp(nr_p, "preset_a") ? 1 : 2;
-        p_setu(p, "CreationNodeMask", 1);
-        p_setu(p, "VisibilityNodeMask", 1);
-        p_setu(p, "DLSSNR.Width", w);
-        p_setu(p, "DLSSNR.Height", h);
-        p_setu(p, "Width", w);
-        p_setu(p, "Height", h);
-        p_setu(p, "OutWidth", w);
-        p_setu(p, "OutHeight", h);
-        p_setu(p, "DLSSNR.Hint.Render.Preset", (unsigned)nr_preset_id);
-        p_setu(p, "DLSSNR.UICorrection", 1);
-        p_setf(p, "DLSSNR.Intensity", 1.0f);
-        p_setu(p, "DLSSNR.Style", 0);
-        p_setf(p, "DLSSNR.LocalStructureStrength", 0.8f);
-        p_setf(p, "DLSSNR.LocalToneStrength", 0.5f);
-        p_setf(p, "DLSSNR.SkinStructureStrength", 0.5f);
-        p_setu(p, "DLSSNR.UseAutoMask", 1);
-        p_setu(p, "DLSSNR.Enabled", 1);
-        NgxResult nr = NR.create(cb, NGX_FEATURE_NEURAL_RENDERING, p, &e->nr_feat);
-        if (NGX_OK(nr) && e->nr_feat)
-            rt_log("dlaa: DLSS-NR Preset %c ACTIVE at %ux%u", nr_preset_id == 1 ? 'A' : 'B', w, h);
-        else
-            e->nr_feat = NULL;
-    }
-    if (!e->feat) {
-        p_setu(p, "CreationNodeMask", 1);
-        p_setu(p, "VisibilityNodeMask", 1);
-        p_setu(p, "Width", w);
-        p_setu(p, "Height", h);
-        p_setu(p, "OutWidth", ow);
-        p_setu(p, "OutHeight", oh);
-        p_seti(p, "PerfQualityValue", perf_quality(w, ow));
-        p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (1 << 6));
-        p_seti(p, "DLSS.Enable.Output.Subrects", 0);
-        if (!D.preset_cfg[0]) snprintf(D.preset_cfg, sizeof D.preset_cfg, "%s", cfg_value("TOTK_DLSS_PRESET"));
-        static const struct { const char *key; int q; } hints[] = {
-            {"DLSS.Hint.Render.Preset.DLAA", NGX_PERFQ_DLAA},
-            {"DLSS.Hint.Render.Preset.UltraQuality", 4},
-            {"DLSS.Hint.Render.Preset.Quality", 2},
-            {"DLSS.Hint.Render.Preset.Balanced", 1},
-            {"DLSS.Hint.Render.Preset.Performance", 0},
-            {"DLSS.Hint.Render.Preset.UltraPerformance", 3},
-        };
-        for (size_t i = 0; i < sizeof hints / sizeof *hints; i++) {
-            int hp = vk_dlaa_resolve_preset(D.preset_cfg, hints[i].q, NULL, 0, NULL);
-            p_setu(p, hints[i].key, (unsigned)hp);
-        }
-        NgxResult cr = N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
-        if (!NGX_OK(cr) || !e->feat) {
-            D.up = 0;
-            return dl_fail("DLSS feature creation", cr);
-        }
-        probe_dlss_dll_version();
-        int q = perf_quality(w, ow), gated = 0;
-        char gen_name[48];
-        int pr = vk_dlaa_resolve_preset(D.preset_cfg, q, gen_name, sizeof gen_name, &gated);
-        rt_log("dlaa: DLSS SuperSampling%s%s created at %ux%u -> %ux%u, quality %d, model %s, preset %c%s (scene fmt %d, depth fmt %d)",
-               N.dlss_ver[0] ? " v" : "", N.dlss_ver,
-               w, h, ow, oh, q, gen_name, 'A' + pr - 1, gated ? " [FP8 GATED -> Gen 1]" : "",
-               (int)t->format, (int)z->format);
-    }
     if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
-    NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-    NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-    NgxResourceVK r_nr_out = res_image(e->nr_out_view, e->nr_out, VK_FORMAT_R16G16B16A16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-    NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
-    NgxResourceVK rm = res_image(e->mv_view, e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
 
     uint64_t now = plat_now_ns();
     double dt = D.last_eval_ns ? (now - D.last_eval_ns) / 1e6 : 0;
     D.last_eval_ns = now;
-    p_setf(p, "FrameTimeDeltaInMsec", dt > 0 && dt < 100 ? (float)dt : 16.67f);
+    float dt_ms = (dt > 0 && dt < 100) ? (float)dt : 16.67f;
 
-    int nr_active = (is_nr && e->nr_feat && NR.evaluate);
-    if (nr_active) {
-        int passes = cfg_int("TOTK_DLSS_NR_PASSES");
-        if (passes < 1) passes = 1;
-        if (passes > 4) passes = 4;
-        p_seti(p, "DLSSNR.Enabled", 1);
-        p_setu(p, "DLSSNR.Width", w);
-        p_setu(p, "DLSSNR.Height", h);
-        p_seti(p, "DLSSNR.DepthInverted", 0);
-        p_seti(p, "DLSSNR.Reset", D.reset);
-        p_setu(p, "DLSSNR.ColorSubrectBaseX", 0);
-        p_setu(p, "DLSSNR.ColorSubrectBaseY", 0);
-        p_setu(p, "DLSSNR.ColorSubrectWidth", w);
-        p_setu(p, "DLSSNR.ColorSubrectHeight", h);
-        p_setu(p, "DLSSNR.OutputSubrectBaseX", 0);
-        p_setu(p, "DLSSNR.OutputSubrectBaseY", 0);
-        p_setu(p, "DLSSNR.OutputSubrectWidth", w);
-        p_setu(p, "DLSSNR.OutputSubrectHeight", h);
-        p_setu(p, "DLSSNR.DepthSubrectBaseX", 0);
-        p_setu(p, "DLSSNR.DepthSubrectBaseY", 0);
-        p_setu(p, "DLSSNR.DepthSubrectWidth", w);
-        p_setu(p, "DLSSNR.DepthSubrectHeight", h);
-        p_setu(p, "DLSSNR.MVecSubrectBaseX", 0);
-        p_setu(p, "DLSSNR.MVecSubrectBaseY", 0);
-        p_setu(p, "DLSSNR.MVecSubrectWidth", w);
-        p_setu(p, "DLSSNR.MVecSubrectHeight", h);
-        p_setf(p, "DLSSNR.MVecScaleX", 1.0f);
-        p_setf(p, "DLSSNR.MVecScaleY", 1.0f);
-        p_setf(p, "DLSSNR.Intensity", 1.0f);
-        p_setu(p, "DLSSNR.Style", 0);
-        p_setf(p, "DLSSNR.LocalStructureStrength", 0.8f);
-        p_setf(p, "DLSSNR.LocalToneStrength", 0.5f);
-        p_setf(p, "DLSSNR.SkinStructureStrength", 0.5f);
-        p_setu(p, "DLSSNR.UseAutoMask", 1);
-        p_setu(p, "DLSSNR.UICorrection", 1);
-        p_setp(p, "DLSSNR.Depth", &rz);
-        p_setp(p, "DLSSNR.MVec", &rm);
-        p_setp(p, "DLSSNR.Output", &r_nr_out);
-        for (int p_idx = 0; p_idx < passes; p_idx++) {
-            p_setp(p, "DLSSNR.Color", p_idx == 0 ? &rc : &r_nr_out);
-            NgxResult nr_r = NR.evaluate(cb, e->nr_feat, p, NULL);
-            if (!NGX_OK(nr_r)) { nr_active = 0; break; }
-            full_barrier(cb);
-            rec_drain();
+    int nr_active = 0;
+    if (D.backend == 2 || D.backend == 3) {
+        if (!vk_fsr4_eval_scene(cb,
+                                t->image, t->format, t->width, t->height, t->img ? t->img->usage : 0,
+                                z->image, z->format, z->width, z->height, z->img ? z->img->usage : 0,
+                                z->img ? z->img->aspect : VK_IMAGE_ASPECT_DEPTH_BIT,
+                                e->mv, VK_FORMAT_R16G16_SFLOAT, w, h,
+                                e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh,
+                                w, h, jx, jy, D.reset, 0, dt_ms)) {
+            D.up = 0;
+            D.failed = 1;
+            return;
         }
-        if (nr_active) D.nr_evals += (uint64_t)passes;
-    }
+    } else if (D.backend == 4) {
+        if (!vk_xess_eval_scene(cb,
+                                t->image, cv, t->format, t->width, t->height,
+                                z->image, zv, z->format, z->width, z->height,
+                                z->img ? z->img->aspect : VK_IMAGE_ASPECT_DEPTH_BIT,
+                                e->mv, e->mv_view, VK_FORMAT_R16G16_SFLOAT, w, h,
+                                e->out, e->out_view, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh,
+                                w, h, jx, jy, D.reset, 0)) {
+            D.up = 0;
+            D.failed = 1;
+            return;
+        }
+    } else {
+        if (!D.params && !NGX_OK(N.alloc_params(&D.params))) return dl_fail("parameter allocation", 0);
+        NgxParam *p = D.params;
 
-    NgxResourceVK *sr_input = nr_active ? &r_nr_out : &rc;
-    p_setp(p, "Color", sr_input);
-    p_setp(p, "Output", &ro);
-    p_setp(p, "Depth", &rz);
-    p_setp(p, "MotionVectors", &rm);
-    p_setf(p, "Jitter.Offset.X", jx);
-    p_setf(p, "Jitter.Offset.Y", jy);
-    p_setf(p, "Sharpness", 0.0f);
-    p_seti(p, "Reset", D.reset);
-    NgxResourceVK rk = mk ? res_image(mk->mask_view, mk->mask, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0)
-                          : res_image(e->mask_view, e->mask, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-    p_setp(p, "DLSS.Input.Bias.Current.Color.Mask", (mk || masked) ? (void *)&rk : NULL);
-    p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
-    p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-    p_setf(p, "MV.Scale.X", 1.0f);
-    p_setf(p, "MV.Scale.Y", 1.0f);
-    p_setu(p, "DLSS.Render.Subrect.Dimensions.Width", w);
-    p_setu(p, "DLSS.Render.Subrect.Dimensions.Height", h);
-    p_setf(p, "DLSS.Pre.Exposure", 1.0f);
-    p_setf(p, "DLSS.Exposure.Scale", 1.0f);
+        static char last_nr_preset[16] = "";
+        const char *nr_p = cfg_value("TOTK_DLSS_NR_PRESET");
+        if (is_nr != D.last_is_nr || strcmp(nr_p, last_nr_preset)) {
+            snprintf(last_nr_preset, sizeof last_nr_preset, "%s", nr_p);
+            if (e->feat && N.release) N.release(e->feat), e->feat = NULL;
+            if (e->nr_feat && NR.release) NR.release(e->nr_feat), e->nr_feat = NULL;
+            D.last_is_nr = is_nr;
+            D.failed = 0;
+        }
+        if (is_nr && NR.loaded && NR.inited && !e->nr_feat) {
+            int nr_preset_id = !strcmp(nr_p, "preset_a") ? 1 : 2;
+            p_setu(p, "CreationNodeMask", 1);
+            p_setu(p, "VisibilityNodeMask", 1);
+            p_setu(p, "DLSSNR.Width", w);
+            p_setu(p, "DLSSNR.Height", h);
+            p_setu(p, "Width", w);
+            p_setu(p, "Height", h);
+            p_setu(p, "OutWidth", w);
+            p_setu(p, "OutHeight", h);
+            p_setu(p, "DLSSNR.Hint.Render.Preset", (unsigned)nr_preset_id);
+            p_setu(p, "DLSSNR.UICorrection", 1);
+            p_setf(p, "DLSSNR.Intensity", 1.0f);
+            p_setu(p, "DLSSNR.Style", 0);
+            p_setf(p, "DLSSNR.LocalStructureStrength", 0.8f);
+            p_setf(p, "DLSSNR.LocalToneStrength", 0.5f);
+            p_setf(p, "DLSSNR.SkinStructureStrength", 0.5f);
+            p_setu(p, "DLSSNR.UseAutoMask", 1);
+            p_setu(p, "DLSSNR.Enabled", 1);
+            NgxResult nr = NR.create(cb, NGX_FEATURE_NEURAL_RENDERING, p, &e->nr_feat);
+            if (NGX_OK(nr) && e->nr_feat)
+                rt_log("dlaa: DLSS-NR Preset %c ACTIVE at %ux%u", nr_preset_id == 1 ? 'A' : 'B', w, h);
+            else
+                e->nr_feat = NULL;
+        }
+        if (!e->feat) {
+            p_setu(p, "CreationNodeMask", 1);
+            p_setu(p, "VisibilityNodeMask", 1);
+            p_setu(p, "Width", w);
+            p_setu(p, "Height", h);
+            p_setu(p, "OutWidth", ow);
+            p_setu(p, "OutHeight", oh);
+            p_seti(p, "PerfQualityValue", perf_quality(w, ow));
+            p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (1 << 6));
+            p_seti(p, "DLSS.Enable.Output.Subrects", 0);
+            if (!D.preset_cfg[0]) snprintf(D.preset_cfg, sizeof D.preset_cfg, "%s", cfg_value("TOTK_DLSS_PRESET"));
+            static const struct { const char *key; int q; } hints[] = {
+                {"DLSS.Hint.Render.Preset.DLAA", NGX_PERFQ_DLAA},
+                {"DLSS.Hint.Render.Preset.UltraQuality", 4},
+                {"DLSS.Hint.Render.Preset.Quality", 2},
+                {"DLSS.Hint.Render.Preset.Balanced", 1},
+                {"DLSS.Hint.Render.Preset.Performance", 0},
+                {"DLSS.Hint.Render.Preset.UltraPerformance", 3},
+            };
+            for (size_t i = 0; i < sizeof hints / sizeof *hints; i++) {
+                int hp = vk_dlaa_resolve_preset(D.preset_cfg, hints[i].q, NULL, 0, NULL);
+                p_setu(p, hints[i].key, (unsigned)hp);
+            }
+            NgxResult cr = N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
+            if (!NGX_OK(cr) || !e->feat) {
+                D.up = 0;
+                return dl_fail("DLSS feature creation", cr);
+            }
+            probe_dlss_dll_version();
+            int q = perf_quality(w, ow), gated = 0;
+            char gen_name[48];
+            int pr = vk_dlaa_resolve_preset(D.preset_cfg, q, gen_name, sizeof gen_name, &gated);
+            rt_log("dlaa: DLSS SuperSampling%s%s created at %ux%u -> %ux%u, quality %d, model %s, preset %c%s (scene fmt %d, depth fmt %d)",
+                   N.dlss_ver[0] ? " v" : "", N.dlss_ver,
+                   w, h, ow, oh, q, gen_name, 'A' + pr - 1, gated ? " [FP8 GATED -> Gen 1]" : "",
+                   (int)t->format, (int)z->format);
+        }
+        NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+        NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        NgxResourceVK r_nr_out = res_image(e->nr_out_view, e->nr_out, VK_FORMAT_R16G16B16A16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+        NgxResourceVK rm = res_image(e->mv_view, e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+        p_setf(p, "FrameTimeDeltaInMsec", dt_ms);
 
-    NgxResult r = N.evaluate(cb, e->feat, p, NULL);
-    if (!NGX_OK(r)) {
-        D.up = 0;
-        return dl_fail("DLSS evaluation", r);
+        nr_active = (is_nr && e->nr_feat && NR.evaluate);
+        if (nr_active) {
+            int passes = cfg_int("TOTK_DLSS_NR_PASSES");
+            if (passes < 1) passes = 1;
+            if (passes > 4) passes = 4;
+            p_seti(p, "DLSSNR.Enabled", 1);
+            p_setu(p, "DLSSNR.Width", w);
+            p_setu(p, "DLSSNR.Height", h);
+            p_seti(p, "DLSSNR.DepthInverted", 0);
+            p_seti(p, "DLSSNR.Reset", D.reset);
+            p_setu(p, "DLSSNR.ColorSubrectBaseX", 0);
+            p_setu(p, "DLSSNR.ColorSubrectBaseY", 0);
+            p_setu(p, "DLSSNR.ColorSubrectWidth", w);
+            p_setu(p, "DLSSNR.ColorSubrectHeight", h);
+            p_setu(p, "DLSSNR.OutputSubrectBaseX", 0);
+            p_setu(p, "DLSSNR.OutputSubrectBaseY", 0);
+            p_setu(p, "DLSSNR.OutputSubrectWidth", w);
+            p_setu(p, "DLSSNR.OutputSubrectHeight", h);
+            p_setu(p, "DLSSNR.DepthSubrectBaseX", 0);
+            p_setu(p, "DLSSNR.DepthSubrectBaseY", 0);
+            p_setu(p, "DLSSNR.DepthSubrectWidth", w);
+            p_setu(p, "DLSSNR.DepthSubrectHeight", h);
+            p_setu(p, "DLSSNR.MVecSubrectBaseX", 0);
+            p_setu(p, "DLSSNR.MVecSubrectBaseY", 0);
+            p_setu(p, "DLSSNR.MVecSubrectWidth", w);
+            p_setu(p, "DLSSNR.MVecSubrectHeight", h);
+            p_setf(p, "DLSSNR.MVecScaleX", 1.0f);
+            p_setf(p, "DLSSNR.MVecScaleY", 1.0f);
+            p_setf(p, "DLSSNR.Intensity", 1.0f);
+            p_setu(p, "DLSSNR.Style", 0);
+            p_setf(p, "DLSSNR.LocalStructureStrength", 0.8f);
+            p_setf(p, "DLSSNR.LocalToneStrength", 0.5f);
+            p_setf(p, "DLSSNR.SkinStructureStrength", 0.5f);
+            p_setu(p, "DLSSNR.UseAutoMask", 1);
+            p_setu(p, "DLSSNR.UICorrection", 1);
+            p_setp(p, "DLSSNR.Depth", &rz);
+            p_setp(p, "DLSSNR.MVec", &rm);
+            p_setp(p, "DLSSNR.Output", &r_nr_out);
+            for (int p_idx = 0; p_idx < passes; p_idx++) {
+                p_setp(p, "DLSSNR.Color", p_idx == 0 ? &rc : &r_nr_out);
+                NgxResult nr_r = NR.evaluate(cb, e->nr_feat, p, NULL);
+                if (!NGX_OK(nr_r)) { nr_active = 0; break; }
+                full_barrier(cb);
+                rec_drain();
+            }
+            if (nr_active) D.nr_evals += (uint64_t)passes;
+        }
+
+        NgxResourceVK *sr_input = nr_active ? &r_nr_out : &rc;
+        p_setp(p, "Color", sr_input);
+        p_setp(p, "Output", &ro);
+        p_setp(p, "Depth", &rz);
+        p_setp(p, "MotionVectors", &rm);
+        p_setf(p, "Jitter.Offset.X", jx);
+        p_setf(p, "Jitter.Offset.Y", jy);
+        p_setf(p, "Sharpness", 0.0f);
+        p_seti(p, "Reset", D.reset);
+        NgxResourceVK rk = mk ? res_image(mk->mask_view, mk->mask, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0)
+                              : res_image(e->mask_view, e->mask, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+        p_setp(p, "DLSS.Input.Bias.Current.Color.Mask", (mk || masked) ? (void *)&rk : NULL);
+        p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+        p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+        p_setf(p, "MV.Scale.X", 1.0f);
+        p_setf(p, "MV.Scale.Y", 1.0f);
+        p_setu(p, "DLSS.Render.Subrect.Dimensions.Width", w);
+        p_setu(p, "DLSS.Render.Subrect.Dimensions.Height", h);
+        p_setf(p, "DLSS.Pre.Exposure", 1.0f);
+        p_setf(p, "DLSS.Exposure.Scale", 1.0f);
+
+        NgxResult r = N.evaluate(cb, e->feat, p, NULL);
+        if (!NGX_OK(r)) {
+            D.up = 0;
+            return dl_fail("DLSS evaluation", r);
+        }
     }
     if (D.reset && (has_mv || !D.evals)) vk_fg_reset_history();
     D.reset = 0;
@@ -1168,12 +1245,27 @@ static int scene_color(VkFormat f) {
     return f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
+// Real bloom chain starts at ~1/4..1/6 of the 3D scene in both dimensions with no depth attachment
+// (e.g. 512x288 or 640x360 at 1440p, 256x144 or 320x180 at 720p). Reject tiny mid-scene probes such as
+// BotW's 1x1 exposure and 12x1 sky-LUT R11G11B10F passes that run right after the sky pass and before
+// deferred lighting (which otherwise fired DLSS prematurely on a sky-only half-black scene buffer and
+// poisoned Transformer Gen 2 history with pitch-black 64x64 tiles whenever a frame reached real bloom).
+static int bloom_start(const VkExec *ex, uint32_t sw, uint32_t sh) {
+    const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
+    if (!c->image || z->image || c->level || !scene_color(c->format)) return 0;
+    uint32_t pw = ex->pass_w, ph = ex->pass_h;
+    if (pw < 64 || ph < 36) return 0;
+    if (pw * 4 > sw || ph * 4 > sh) return 0;
+    if (pw * 16 < sw || ph * 16 < sh) return 0;
+    return 1;
+}
+
 int vk_dlaa_pass(VkExec *ex) {
     if (!dl_active() || D.done) return 0;
     const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
     // G-buffer: >= 3 colour targets + D32F depth >= DLAA_SCENE_MIN_W (Switch 2 pass 0168/0170/0172).
     if (ex->pass_ncolor >= 3 && z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W) {
-        D.gbuf_w = D.gbuf && D.gbuf_w > z->width ? D.gbuf_w : z->width;
+        if (!D.gbuf || z->width > D.gbuf_w) D.gbuf_w = z->width, D.gbuf_h = z->height;
         D.gbuf = 1, D.armed = 0;
         if (c->image && c->format == VK_FORMAT_R8G8B8A8_UNORM && c->width == z->width && c->height == z->height &&
             c->samples <= 1 && !c->is3d && (!D.ids_ok || c->width >= D.ids.width))
@@ -1184,8 +1276,7 @@ int vk_dlaa_pass(VkExec *ex) {
     if (D.gbuf && !D.armed && !D.ended && !z->image && ex->pass_ncolor == 1 && c->image && scene_color(c->format) &&
         c->width >= D.gbuf_w && !c->level)
         D.nodepth = c->image;
-    if (D.nodepth && !D.armed && !D.ended && ex->pass_w && ex->pass_w * 4 <= D.gbuf_w && c->image &&
-        scene_color(c->format)) {
+    if (D.nodepth && !D.armed && !D.ended && bloom_start(ex, D.gbuf_w, D.gbuf_h)) {
         D.ended = 1;
         return 0;
     }
@@ -1202,8 +1293,8 @@ int vk_dlaa_pass(VkExec *ex) {
     }
     if (!D.armed) return 0;
     if (!D.ended) {
-        // Bloom chain start: quarter width of scene in scene_color format ends the 3D scene.
-        if (!ex->pass_w || ex->pass_w * 4 > D.color.width || !c->image || !scene_color(c->format)) return 0;
+        // Bloom chain start: quarter-to-fifth resolution scene_color pass with no depth ends the 3D scene.
+        if (!bloom_start(ex, D.color.width, D.color.height)) return 0;
         D.ended = 1;
         unsigned o[2], s[2];
         res_sizes(o, s);
@@ -1258,8 +1349,8 @@ static float dlss_lod_bias_for_preset(void) {
 void vk_dlaa_frame(void) {
     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE;
     preset_check();
-    const char *up = cfg_value("TOTK_UPSCALER");
-    int on = N.available && (!strcmp(up, "dlss") || (!strcmp(up, "off") && cfg_bool("TOTK_DLAA")));
+    int want = wanted_temporal_backend();
+    int on = want != 0;
     static float applied_bias = 0.0f;
     float want_bias = (on && !D.failed) ? dlss_lod_bias_for_preset() : 0.0f;
     if (fabsf(want_bias - applied_bias) > 0.01f) {
@@ -1267,8 +1358,10 @@ void vk_dlaa_frame(void) {
         vk_sampler_dlss_bias(want_bias);
         rt_log("dlaa: texture mip LOD bias %.2f", (double)want_bias);
     }
-    if (on != D.on) {
-        rt_log("dlaa: %s", on ? "on" : "off");
+    if (want != D.backend || on != D.on) {
+        static const char *const bnames[] = {"off", "DLSS", "AMD FSR 4", "AMD FSR 3.1", "Intel XeSS 2"};
+        rt_log("dlaa: temporal upscaler -> %s", bnames[want >= 0 && want <= 4 ? want : 0]);
+        D.backend = want;
         D.on = on;
         D.failed = 0;
         D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;

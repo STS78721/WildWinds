@@ -2,7 +2,7 @@
   "_comment": "The Legend of Zelda: Breath of the Wild - Switch 2 Edition (1.9.0) ExeFS. Hashes only; no game data.",
   "short_name": "botw",
   "display_name": "The Legend of Zelda: Breath of the Wild",
-  "port_version": "0.1.0",
+  "port_version": "0.2.0",
   "display_version": "1.9.0",
   "title_id": "04007EF00011E001",
   "wraps": [],

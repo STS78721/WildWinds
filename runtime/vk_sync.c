@@ -20,6 +20,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_xefg.h"
 #include "platform/platform.h"
 
 #define WEAK __attribute__((weak))
@@ -487,6 +488,7 @@ uint64_t vk_sync_submit_record(VkSyncRecordFn record, void *context, uint64_t su
     ts_begin(s->cb);
     int recorded = record(s->cb, fence, submitted_ticks, context);
     s = &slots[cur_slot];   // the last part (vk_sync_split)
+    if (vk_texture_record_small_readbacks(s->cb, fence)) recorded = 1;
     if (recorded) ts_end(s->cb, fence);
     else ts_drop();
     // The recorder is done with the part: the end-of-submission crumb, then the end, by the recorder when it records.
@@ -510,9 +512,9 @@ uint64_t vk_sync_submit_record(VkSyncRecordFn record, void *context, uint64_t su
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
-    if (recorded && c->has_nv_reflex) vk_reflex_marker(2, lsid.presentID);   // VK_LATENCY_MARKER_RENDERSUBMIT_START_NV
+    if (recorded && (c->has_nv_reflex || vk_xell_active())) vk_reflex_marker(2, lsid.presentID);   // RENDERSUBMIT_START
     VkResult r = rec_submit(&si, VK_NULL_HANDLE);
-    if (recorded && c->has_nv_reflex) vk_reflex_marker(3, lsid.presentID);   // VK_LATENCY_MARKER_RENDERSUBMIT_END_NV
+    if (recorded && (c->has_nv_reflex || vk_xell_active())) vk_reflex_marker(3, lsid.presentID);   // RENDERSUBMIT_END
     if (r != VK_SUCCESS) {
         vk_device_fault_report(r);
         rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)fence, (int)r);

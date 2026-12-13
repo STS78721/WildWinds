@@ -302,6 +302,15 @@ void wsys_client_size(int *w, int *h) {
     if (g_win) SDL_GetWindowSizeInPixels(g_win, w, h);
 }
 
+void *wsys_native_hwnd(void) {
+#ifdef _WIN32
+    return g_win ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL)
+                 : NULL;
+#else
+    return NULL;
+#endif
+}
+
 int wsys_minimized(void) { return g_win && (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)); }
 
 static void resize_window(void *arg) {

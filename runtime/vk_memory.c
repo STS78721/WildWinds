@@ -437,8 +437,12 @@ static inline void pool_note_fence(PoolRec *r, uint64_t f) {
 
 static void pool_fini_wait(VkCtx *c, uint64_t target) {
     if (!pool_fini_idle_mode()) {
-        if (target && vk_sync_fence_done() < target) vk_sync_fence_wait(target, UINT64_MAX);
-        return;
+        if (!target) return;
+        uint64_t issued = vk_sync_issued();
+        if (issued && target <= issued) {
+            if (vk_sync_fence_done() < target) vk_sync_fence_wait(target, UINT64_MAX);
+            return;
+        }
     }
     vk_queue_lock();
     vkQueueWaitIdle(c->gfx_queue);
@@ -501,11 +505,19 @@ void vk_pool_fini(pool_t *p) {
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
     // name them (the game frees a pool only once the GPU is done with it, but its CPU writes may still be queued).
     if (r->mbuf) {
-        uint64_t retire_at = vk_sync_issued() + 1;
-        uint64_t lf = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
-        if (lf > retire_at) retire_at = lf;
-        mirror_retiring(r);
-        vk_completion_add(retire_at, mirror_retire, r);
+        uint64_t issued = vk_sync_issued();
+        if (issued) {
+            uint64_t retire_at = issued + 1;
+            uint64_t lf = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
+            if (lf > retire_at) retire_at = lf;
+            mirror_retiring(r);
+            vk_completion_add(retire_at, mirror_retire, r);
+        } else {
+            vk_queue_lock();
+            vkQueueWaitIdle(c->gfx_queue);
+            vk_queue_unlock();
+            destroy_rec(c, r);
+        }
     } else destroy_rec(c, r);
 }
 
@@ -1584,8 +1596,16 @@ static void mirror_mode(int discrete) {
     int mode = discrete ? 1 : 0;   // 0 import, 1 mirror, 2 verify
     const char *why = discrete ? "auto, discrete gpu" : "auto, uma";
     if (strcmp(e, "auto")) {
-        if (!strcmp(e, "import")) mode = 0, why = "TOTK_MEMORY=import";
-        else if (!strcmp(e, "mirror")) mode = 1, why = "TOTK_MEMORY=mirror";
+        if (!strcmp(e, "import")) {
+            if (discrete && !cfg_from_env("TOTK_MEMORY")) {
+                rt_log("mem: migrating persisted memory=import to auto (mirror) on discrete GPU to prevent PCIe read stalls");
+                cfg_set("TOTK_MEMORY", "auto");
+                cfg_save();
+                mode = 1, why = "auto, discrete gpu (migrated from import)";
+            } else {
+                mode = 0, why = discrete ? "TOTK_MEMORY=import (explicit env override on discrete GPU)" : "TOTK_MEMORY=import";
+            }
+        } else if (!strcmp(e, "mirror")) mode = 1, why = "TOTK_MEMORY=mirror";
         else if (!strcmp(e, "verify")) mode = 2, why = "TOTK_MEMORY=verify";
         else rt_log("mem: TOTK_MEMORY=%s is not import, mirror, verify or auto: auto", e);
     }
@@ -2868,12 +2888,18 @@ static void *staging_alloc(VkDeviceSize size, VkBufferUsageFlags usage, VmaMemor
         plat_rmutex_lock(&cmd_lock);
         if (!*tried_p) {
             uint32_t type;
-            VmaPoolCreateInfo pi = {.blockSize = STG_BLOCK, .minBlockCount = STG_MIN_BLOCKS};
+            uint32_t min_blocks = STG_MIN_BLOCKS;
+            if (mem_usage == VMA_MEMORY_USAGE_AUTO_PREFER_HOST &&
+                vmaFindMemoryTypeIndexForBufferInfo(c->vma, &bi, &aci, &type) == VK_SUCCESS) {
+                uint64_t heap_gib = c->mem_props.memoryHeaps[c->mem_props.memoryTypes[type].heapIndex].size >> 30;
+                if (heap_gib >= 12) min_blocks = 4;
+            }
+            VmaPoolCreateInfo pi = {.blockSize = STG_BLOCK, .minBlockCount = min_blocks};
             if (vmaFindMemoryTypeIndexForBufferInfo(c->vma, &bi, &aci, &type) == VK_SUCCESS) {
                 pi.memoryTypeIndex = type;
                 if (vmaCreatePool(c->vma, &pi, pool_p) != VK_SUCCESS) *pool_p = NULL;
-                rt_log("vk: %s pool %s (mem type %u, %d blocks of %llu MiB)", label,
-                       *pool_p ? "created" : "unavailable: default pool", type, STG_MIN_BLOCKS,
+                rt_log("vk: %s pool %s (mem type %u, %u blocks of %llu MiB)", label,
+                       *pool_p ? "created" : "unavailable: default pool", type, min_blocks,
                        (unsigned long long)(STG_BLOCK >> 20));
             } else {
                 rt_log("vk: %s pool unavailable: default pool", label);
@@ -2882,7 +2908,13 @@ static void *staging_alloc(VkDeviceSize size, VkBufferUsageFlags usage, VmaMemor
         }
         plat_rmutex_unlock(&cmd_lock);
     }
-    if (*pool_p && bi.size <= STG_BLOCK / 2) aci.pool = *pool_p;
+    if (ninflight) {
+        plat_once(&cmd_once, cmd_init, NULL);
+        plat_rmutex_lock(&cmd_lock);
+        if (ninflight) retire(c, 0);
+        plat_rmutex_unlock(&cmd_lock);
+    }
+    if (*pool_p && bi.size <= STG_BLOCK) aci.pool = *pool_p;
     VmaAllocationInfo info;
     VkBuffer b;
     VmaAllocation a;
@@ -3044,6 +3076,15 @@ void vk_defer_view(VkImageView view) { if (view) defer(DEAD_VIEW, (uint64_t)(uin
 void vk_defer_buffer_view(VkBufferView view) { if (view) defer(DEAD_BUFFER_VIEW, (uint64_t)(uintptr_t)view, NULL); }
 void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc) {
     if (buf) defer(DEAD_BUFFER_VMA, (uint64_t)(uintptr_t)buf, alloc);
+}
+void vk_defer_buffer_at(VkBuffer buf, VmaAllocation alloc, uint64_t tl) {
+    if (!buf) return;
+    plat_once(&cmd_once, cmd_init, NULL);
+    plat_rmutex_lock(&cmd_lock);
+    if (ndead == cap_dead) grow((void **)&dead, &cap_dead, sizeof *dead);
+    uint64_t protect = tl > tl_protected ? tl : tl_protected;
+    dead[ndead++] = (Dead){DEAD_BUFFER_VMA, (uint64_t)(uintptr_t)buf, alloc, open_active ? open_b.seq : next_seq, protect};
+    plat_rmutex_unlock(&cmd_lock);
 }
 
 void vk_mem_protect_until(uint64_t timeline_value) {

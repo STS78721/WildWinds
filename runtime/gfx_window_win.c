@@ -385,6 +385,8 @@ void wsys_client_size(int *w, int *h) {
     *w = rc.right, *h = rc.bottom;
 }
 
+void *wsys_native_hwnd(void) { return (void *)g_hwnd; }
+
 int wsys_minimized(void) { return IsIconic(g_hwnd) != 0; }
 
 void wsys_resize(int cw, int ch) {

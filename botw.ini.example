@@ -5,15 +5,23 @@
 [display]
 fullscreen = 0
 window_size = 1920x1080
-vk_present = mailbox
+vk_present = fifo
 perf_overlay = off
+# Upscaler: fsr (AMD FSR 1.0 default), dlss, fsr4 (AMD FSR 4.1.2 ML), fsr3 (AMD FSR 3.1.6), xess (Intel XeSS 2), nis, mako, bilinear, off
 upscaler = fsr
 upscaler_preset = quality
 sharpness = 80
 dlss_preset = auto
-reflex = off
+fsr4_model = auto
+# Frame Generation: off (default), dlss_fg (NVIDIA DLSS Frame Gen 2x-6x), fsr3_fg (AMD Native Vulkan FSR FG 4.0/3.1), xefg (Intel XeSS-FG DX12 Interop), msm_fg (Universal Compute Optical Flow)
 fg_mode = off
 fg_mult = 2x
+# Low Latency: NVIDIA Reflex (off/on/boost), AMD Anti-Lag 2 (off/on), Intel XeLL (off/on)
+reflex = off
+antilag2 = off
+xell = off
+# Experimental pure-Vulkan Frame Warp (Reflex 2) — strictly opt-in (off by default)
+framewarp = 0
 
 [graphics]
 # Output canvas & HUD resolution (restart): original (1440p), 720, 900, 1080, 1440, 2160 (4K)

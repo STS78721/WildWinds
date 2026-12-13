@@ -22,8 +22,14 @@ typedef struct VkCtx {
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t gfx_family;                    // graphics + compute + presentation on win32
     uint32_t xfer_family;                   // a transfer-only family when the GPU has one, else gfx_family
+    uint32_t compute_family;                // dedicated compute family when available, else gfx_family
+    uint32_t present_family;                // dedicated present queue family for AMD FSR FG (gfx_family or compute)
+    uint32_t acquire_family;                // dedicated image-acquire queue family for AMD FSR FG
     VkQueue gfx_queue;                      // graphics + present
     VkQueue xfer_queue;                     // equals gfx_queue when xfer_shared
+    VkQueue compute_queue;                  // async compute queue (or gfx_queue when shared)
+    VkQueue present_queue;                  // separate present queue for AMD FSR FG (or gfx_queue when only 1 queue)
+    VkQueue acquire_queue;                  // separate acquire queue for AMD FSR FG (or gfx_queue when shared)
     int xfer_shared;                        // 1: no separate queue; serialise with gfx_queue
     VmaAllocator vma;
     VkSemaphore timeline;                   // one timeline semaphore; values are issued by vk_sync.c
@@ -52,7 +58,11 @@ typedef struct VkCtx {
         has_maintenance6,                   // Vulkan 1.4 core maintenance6
         has_host_image_copy,                // Vulkan 1.4 core hostImageCopy (direct CPU->VRAM tiled upload into GENERAL)
         has_host_image_copy_src,            // Vulkan 1.4 core hostImageCopy readback (direct VRAM->CPU from GENERAL)
-        has_index_type_uint8;               // Vulkan 1.4 core indexTypeUint8 (zero-copy byte index buffers)
+        has_index_type_uint8,               // Vulkan 1.4 core indexTypeUint8 (zero-copy byte index buffers)
+        has_ext_mem_win32,                  // VK_KHR_external_memory_win32 (Vulkan->DX12 interop for Intel XeSS-FG)
+        has_ext_sem_win32,                  // VK_KHR_external_semaphore_win32 (Vulkan->DX12 fence sync)
+        device_luid_valid;                  // VkPhysicalDeviceIDProperties::deviceLUIDValid
+    uint8_t device_luid[8];                 // VkPhysicalDeviceIDProperties::deviceLUID (DXGI adapter match)
     uint32_t api_version;                   // negotiated VK_API_VERSION_1_3 or VK_API_VERSION_1_4
     PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2;  // set when has_depth_bias_control
     PFN_vkCopyMemoryToImage copy_memory_to_image;   // set when has_host_image_copy
@@ -154,6 +164,11 @@ typedef struct {
     int fg_ready;
     int fg_prev;
     int fg_cur;
+    int xefg_mode;
+    uint32_t xefg_slot;
+    uint64_t xefg_sig_val;
+    int xefg_reset;
+    float xefg_dt_ms;
 } VkPresentTicket;
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
@@ -171,6 +186,7 @@ int vk_fg_active_multiplier(void);
 int vk_fg_history_ready(void);
 int vk_present_fg_frame(float alpha);
 int vk_present_fg_frame_ticket(float alpha, const VkPresentTicket *t);
+uint64_t vk_present_fg_gpu_ns(void);
 void vk_reflex_submit_frame(uint64_t id);   // this thread's submissions belong to frame id (0: the game's current one)
 uint64_t vk_reflex_submit_id(void);
 void vk_reflex_present_frame(uint64_t id);  // the present thread, before the blit of frame id
@@ -367,6 +383,7 @@ void vk_defer_view(VkImageView view);
 void vk_defer_buffer_view(VkBufferView view);
 void vk_exec_image_gone(VkImage image);   // destroy_tex, texture lock held: the replay's views of image go with it
 void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc);
+void vk_defer_buffer_at(VkBuffer buf, VmaAllocation alloc, uint64_t tl);
 void vk_exec_buffer_gone(VkBuffer buf);
 // ---- ASTC (vk_astc.c). TOTK_ASTC = auto | gpu | native | cpu | check; see vk_astc.c.
 enum { VK_ASTC_CPU, VK_ASTC_GPU, VK_ASTC_NATIVE, VK_ASTC_CHECK };
@@ -473,6 +490,7 @@ void vk_texture_storage_bound_locked(const VkTexImage *img, int written);   // b
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small mirrored target holds GPU texels its storage lacks
+int vk_texture_record_small_readbacks(VkCommandBuffer cb, uint64_t fence); // piggyback wb_at_fence copies at submission end
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(const dpool_ref *pool, int id, uint8_t swz[4]);
@@ -544,6 +562,7 @@ void rdoc_init(void);                     // runtime/rdoc.c: TOTK_RDOC debug cap
 int rdoc_active(void);
 void rdoc_after_present(uint64_t frame);
 void vk_present_drain(void);               // returns once every queued present was submitted to gfx_queue
+void vk_present_drain_range(uint64_t addr, uint64_t size); // drain only if active/queued present overlaps [addr, addr+size)
 int vk_replay_async(void);                 // TOTK_REPLAY_ASYNC (default 0): submissions replay on the replay thread
 void vk_program_release(const prog_t *p);  // GfxBackend.program_release: vk_pipeline.c; weak no-op in vk_backend.c
 void vk_backend_shutdown(void);            // presents, vk_sync_shutdown, vk_mem_shutdown, vk_shutdown in that order
@@ -682,5 +701,15 @@ void vk_clear_stencil_masked(VkCommandBuffer cb, VkFormat format, uint32_t sampl
                              VkImageView view, uint32_t width, uint32_t height, VkRect2D scissor,
                              uint32_t mask, uint32_t value);
 void vk_clear_shutdown(VkDevice device);   // after device idle, before destroying the device
+
+// OOM eviction helper (vk_texture.c, caller holds vk_texture_lock).
+int vk_texture_evict_oom_locked(void);
+
+// Multi-vendor present spatial upscalers (vk_upscale.c: NVIDIA NIS + MAKO Spatial Scaler).
+#define VK_UPSCALE_NIS  1
+#define VK_UPSCALE_MAKO 2
+int vk_upscale_record(int mode, VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4],
+                      VkImage dst, const int out[4]);
+void vk_upscale_release(void);
 
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h

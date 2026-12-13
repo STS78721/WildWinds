@@ -878,13 +878,16 @@ NVN_API(nvnWindowAcquireTexture) {
         nvn_sleep_until(at);
         perf_end(PERF_PACE, p0);
     }
+    uint64_t fid = vk_reflex_frame_reserve();
     {
         uint64_t p0 = perf_begin();
         vk_reflex_sleep();
         vk_antilag_sleep();
+        vk_xell_sleep((uint32_t)fid);
         perf_end(PERF_PACE, p0);
     }
-    vk_reflex_marker(0, vk_reflex_frame_begin());   // VK_LATENCY_MARKER_SIMULATION_START_NV: new frame + present ID
+    vk_reflex_frame_publish(fid);
+    vk_reflex_marker(0, fid);   // VK_LATENCY_MARKER_SIMULATION_START_NV (+ XeLL SIMULATION_START)
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
 }
 

@@ -1,5 +1,46 @@
 # Changelog
 
+## SteelTemple WildWinds 0.2.0 — Direct `.nup` RomFS, Native Linux / Steam Deck AppImage, All-Vendor Graphics Stack, 100% Shader Prewarm `.pack` & OLED Flicker Fix
+
+Major storage, cross-platform (**Windows 10/11 + Linux / Steam Deck `x86_64.AppImage`**), all-vendor graphics/frame-generation/low-latency parity, shader-pipeline, and smoothness release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`), adding **direct in-place `.nup` RomFS loading (`TOTKRFS2`)** (zero ~16 GB disk duplication), **native Linux / Steam Deck Pure-Rust AppImage support** (Steam Runtime 3 Sniper glibc 2.31, FFmpeg H.264 cutscenes, and bundled AMD FSR 4.1.2 / 3.1.6 bridge), the **complete all-vendor upscaling, frame-generation & low-latency stack** (**NVIDIA DLSS 4/4.5 + DLSS-G 2×–6× + Reflex**, **AMD FSR 4.1.2 ML & FSR 3.1.6 + AMD Native Vulkan FSR Frame Generation (4.0/3.1) + Anti-Lag 2**, **Intel XeSS 2 + Intel XeSS-FG (DX12 Interop) + Intel XeLL**, **Universal Compute Optical-Flow FG**, **AMD FSR 1.0**, **NVIDIA NIS**, **MAKO**, and **Experimental Pure-Vulkan Frame Warp** — off by default), **100.00% offline Switch 2 BotW shader prewarming** into a single **`shader-cache.pack` (`TKSPACK1`)** archive, long-session OOM render-target recovery, and permanent **OLED VRR brightness-flicker / DLSS 4.5 / red-inventory** fixes.
+
+### Highlights
+
+- **Native Linux & Steam Deck Pure-Rust AppImage (`SteelTemple-WildWinds-0.2.0-x86_64.AppImage`):**
+  - Full 100% Pure-Rust Linux / Steam Deck AppImage (zero Python, zero `.NET`, built against Steam Runtime 3 Sniper glibc 2.31) bundling `WildWindsLauncher`, `st-recomp`, `ns2_xlate`, LLVM 23 + pruned Sniper sysroot, SDL3, LGPL FFmpeg 7.1 H.264 cutscene decoder (`dlopen`), and `bin/fsr4/libffx_vk_linux.so` + signed AMD FidelityFX SDK 2.4.0 DLLs for native AMD FSR 4.1.2 / 3.1.6 on Steam Deck & Linux.
+- **Direct In-Place `.nup` RomFS Loading (`TOTKRFS2`):**
+  - `runtime/romfs.c` now reads Switch 2 `.nup` packages directly in-place (including `CODEC_ZSTD` entries, overlay manifests, RESTBL, and HeapDef patches) with superblock + TOC SHA-256 verification and **zero ~16 GB RomFS duplication on disk**, while keeping 100% backward compatibility with existing `TOTKRFS1` `romfs_packed/` installations and `aoc-1..3` DLC/Upgrade packs.
+- **Complete All-Vendor Upscaling, Frame Generation & Low-Latency Parity:**
+  - **NVIDIA DLSS 4 / 4.5 + DLSS-G (`2×`–`6×`) + Reflex:** Super Resolution & DLAA (`Preset K / M / L / F`), Multi-Frame Generation, and `VK_NV_low_latency2` Reflex pacing.
+  - **AMD FSR 4.1.2 ML & FSR 3.1.6 + AMD Native Vulkan FSR Frame Generation (4.0/3.1) + Anti-Lag 2:** Bundled AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`) wired into both the 3D scene upscaling pipeline (`vk_fsr4.cpp`) and a native Vulkan `FrameInterpolationSwapChainVK` (`vk_fsr_fg.cpp`) with dedicated Vulkan present/acquire/compute queues (`2.0×` live-verified with tear-free FIFO), alongside `VK_AMD_anti_lag`.
+  - **Intel XeSS 2 + Intel XeSS-FG (DX12 Interop) + Intel XeLL:** Bundled Intel XeSS SDK 3.0.2 (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`) delivering native Vulkan XeSS Super Resolution (`vk_xess.cpp`), Vulkan→DX12 interop Frame Generation (`vk_xefg.cpp`, `VK_KHR_external_memory_win32` / `VK_KHR_external_semaphore_win32`, live-switchable swapchain ownership), and Xe Low Latency pacing (`xell = off` default, auto-engaged with XeSS-FG or selectable standalone).
+  - **Universal Compute Optical-Flow FG, AMD FSR 1.0, NVIDIA NIS & MAKO Spatial Scalers (`vk_fg.c`, `vk_upscale.c`):** Pure-Vulkan compute frame generation (`2×`–`4×`) and spatial scalers working on every Vulkan 1.3+ GPU with zero external DLLs (**AMD FSR 1.0** remains the clean fresh-install default).
+  - **Experimental Pure-Vulkan Frame Warp (Reflex 2 — Off by default) (`vk_framewarp.c`):** Late camera reprojection (`~0.09 ms` at 4K) exposed strictly as an opt-in Experimental toggle (`framewarp = 0` default).
+- **Long-Session Render Target View OOM Hardening:**
+  - Restricted attachment views to strict attachment-only `VkImageViewUsageCreateInfo`, added automatic released-texture OOM eviction retry (`vk_texture_evict_oom_locked`) and `img->format` fallback, and replaced mid-gameplay `rt_fatal` aborts with graceful attachment skipping.
+- **100.00% Pure-Rust Offline Shader Prewarm & Single-File `shader-cache.pack` (`TKSPACK1`):**
+  - Added Pure-Rust `Yaz0` decompression, Switch 2 NVN2 (`0xC9`) `BAHS` (`.sharcb`) extraction, BotW `Pack/` (`Bootup_Graphics`, `TitleBG`, `Dungeon*`, `Remains*`) scanning, and `TOTKRFS1` (`aoc-index.bin` + `romfs.bin`) auto-discovery for `aoc-1..3` DLC & Switch 2 Upgrade Packs in `st-recomp.exe` — raising offline shader coverage from `1.72%` to **`100.00%`** (`13,286` unique programs scanned in `~1.2 s`, `1,339/1,339` match against live gameplay).
+  - Automatically merges existing gameplay `shader-programs.bin` / `shader-answers.bin`, warms all `13,774` variants into the GPU driver GPL cache in `8,000`-shader batches (`0` failed in ~63 s), cleans temporary seed blobs, and folds all `54,608` loose files into a single `shader-cache/shader-cache.pack` (`17 ms` boot use-mask load).
+  - `WildWindsLauncher.exe` now clears stale `shader-cache.pack` files automatically whenever `ns2_xlate.id` updates.
+- **Pure-Rust Shader Compiler (`ns2_xlate.exe` / `st-sm86-spirv`) NVIDIA Stability Fixes:**
+  - **Fixed NVIDIA `nvoglv64.dll` GPL Access Violation (`OpKill` Merge-Block Bug):** Added Pass 5 (`split_merge_block_kill`) in `opt.rs` so `OpKill` never terminates a structured merge block directly during GPL compilation.
+  - **Fixed NVIDIA 610–621 `IABS` `VK_ERROR_DEVICE_LOST`:** Rewrites `SAbs(x)` / `SMax(x, -x)` to bit-exact sign-multiply `x * ((x >> 31) | 1)`.
+- **DLSS 4.5 Transformer Gen 2, OLED VRR Brightness Flicker, Red Inventory & Aliased Texture Fixes:**
+  - **Eliminated OLED VRR Movement Brightness Flicker (`vk_dlaa.c`, `vk_backend.c`, `gfx_present.c`):** Replaced the clip-space `|m[10] - 1.0| > 0.35` camera-cut check (which falsely fired on normal forward movement at BotW's `0.1 m` near plane — resetting DLSS Transformer Gen 2 history & exposure `46` times per `300` moving frames) with a near-plane-invariant world-space eye-teleport (`> 15 m`) + far-field view-direction detector (**`46 → 0` false camera resets**). Added `VkQueryPool` GPU-timestamp lead (`vk_present_fg_gpu_ns()`) and phase-locked `8.333 ms` grid pacing + zero-wait hitch recovery to Optical-Flow FG so 120 Hz WOLED VRR displays hold dead-even scanout (`8.28–8.35 ms`) without dipping into LFC on hitches (`35–42 ms → 19.2 ms`).
+  - **Fixed `64×64` Black-Tile Jump Flashes (`vk_dlaa.c`):** Tightened `bloom_start()` to reject BotW's tiny mid-scene probes (`1×1` exposure, `12×1` sky LUT) and mip `level != 0` downsamples, locked `D.cam_addr` to the main G-buffer, and reset temporal history on abrupt projection jumps (`0` black-tile flashes across jumps on Preset K & Transformer Gen 2 Preset M; 100% lit scene anti-aliased on every frame).
+  - **Fixed Red Inventory Flash Frames (`vk_texture.c` `slot_resolve()`):** Added format/size/aspect compatibility checks and preserved in-flight released render targets so transient targets never alias to single-channel `R8` buffers (`0` red flashes across 500+ frames, `0` Vulkan validation errors).
+  - **Fixed Pool-Bound Aliased Texture `init_image()` Split Ordering (`vk_texture.c` `init_image_now()`):** Pool-bound aliased targets created mid-frame initialize inline at their exact replay point instead of ahead of earlier passes across command-buffer splits.
+- **Frametime, Non-ReBAR Discrete GPU & Clean Defaults Polish:**
+  - Added piggybacked zero-round-trip async small/pitch texture readbacks (`wb_at_fence`), fence-tracked `pool_fini`, coalesced async save commits, VRAM-aware ASTC BC1 auto-compression, 256 MiB reusable staging pool, strict `identicalMemoryTypeRequirements && rebar >= 512 MiB` guard on discrete-GPU `hostImageCopy`, and discrete-GPU `memory = import → auto` auto-repair + accurate F1 menu labels (`Import (iGPU / UMA)`).
+  - Universal SSE4.2 (`x86-64-v2`) `libbotwrt.a` (`0` unguarded AVX/BMI instructions) and tear-free `vk_present = fifo` default on clean installs.
+
+### Install & Update
+
+- **In-Place Update (Recommended):** Open **WildWindsLauncher** → **Check Updates** → **Update & Relink v0.2.0** (or extract `SteelTemple-WildWinds-0.2.0-Update.zip` over your install folder). Saves, `botw.ini`, DLC packs (`aoc-1..3`), and mods are preserved.
+- **New Install:** Run `SteelTemple-WildWinds-0.2.0-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-WildWinds-0.2.0-Portable-StandAlone.zip`.
+
+---
+
 ## SteelTemple WildWinds 0.1.3 — Discrete GPU Performance Hotfix
 
 Quick hotfix for the Vulkan 1.4 fast path introduced in `0.1.2`.

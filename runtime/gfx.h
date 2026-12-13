@@ -27,10 +27,16 @@ int gfx_window_focused(void);
 // NVIDIA Reflex (gfx_present.c, VK_NV_low_latency2): the NVN front end and the input service mark a frame's stages.
 // The markers and the sleep return at once with Reflex off or unsupported.
 void vk_reflex_marker(int marker, uint64_t present_id);   // present_id: the frame's (vk_reflex_frame_begin)
+uint64_t vk_reflex_frame_reserve(void);                   // allocate next present_id before latency sleeps
+void vk_reflex_frame_publish(uint64_t id);                // publish present_id after latency sleeps (before markers)
 uint64_t vk_reflex_frame_begin(void);   // SIMULATION_START: the new frame's present ID
 uint64_t vk_reflex_frame(void);         // the ID of the frame the game simulates now
 void vk_reflex_sleep(void);             // before SIMULATION_START: the driver's latency sleep
 void vk_antilag_sleep(void);            // AMD Anti-Lag 2 frame-start marker (no-op when unsupported/off)
+#ifdef __cplusplus
+extern "C"
+#endif
+void vk_xell_sleep(uint32_t frame_id);  // Intel Xe Low Latency (XeLL) frame-start sleep (no-op when off)
 
 // ---- shader service client (gfx_shader.c)
 enum { GFX_STAGE_VS, GFX_STAGE_TCS, GFX_STAGE_TES, GFX_STAGE_GS, GFX_STAGE_FS, GFX_STAGE_CS };

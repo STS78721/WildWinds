@@ -460,7 +460,13 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         else:
             lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
             if src.suffix == '.cpp':   # the Ampere lowering headers (runtime/third_party/eglantine) need C++20
-                lines.append(f'  rtflags = $rtflags -std=c++20 -I {cmd_path(RUNTIME / "third_party" / "eglantine")}')
+                lines.append(
+                    f'  rtflags = $rtflags -std=c++20'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "eglantine")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "fidelityfx")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "fidelityfx" / "framegeneration" / "include")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "xess" / "inc")}'
+                )
         rt.append(o)
     objs['runtime'] = rt
     every = [o for v in objs.values() for o in v]
@@ -867,10 +873,11 @@ def main():
         DEPS = (args.deps or DEFAULT_DEPS).resolve()
         dlls = sorted((DEPS / 'bin').glob('*.dll')) if WIN else []
     if DEPS and not WIN:
-        # A release (--deps): Opus, libvpx and zstd go into the executable, so it needs no more than libc, Vulkan and
-        # the libSDL3.so.0 beside it
-        for lib in ('opus', 'vpx', 'zstd'):
-            LINK_LIBS[LINK_LIBS.index(f'-l{lib}')] = f'-l:lib{lib}.a'
+        # A release (--deps): Opus, libvpx, dav1d and zstd go into the executable, so it needs no more than libc,
+        # Vulkan and the shared libs (libSDL3.so.0, optional FFmpeg H.264) beside it
+        for lib in ('opus', 'vpx', 'dav1d', 'zstd'):
+            if f'-l{lib}' in LINK_LIBS:
+                LINK_LIBS[LINK_LIBS.index(f'-l{lib}')] = f'-l:lib{lib}.a'
     if args.sysroot and not WIN:
         # Every compile and the link: the game then needs no newer glibc than the sysroot's (the Steam Runtime's)
         sysroot = ['--target=x86_64-linux-gnu', f'--sysroot={cmd_path(args.sysroot.resolve())}']
@@ -881,33 +888,47 @@ def main():
         if not tool.is_file():
             sys.exit(f'{tool} not found: install ' + ('MSYS2 UCRT64 clang, lld and ninja' if WIN else 'clang, lld and ninja')
                      + ' (docs/building.md)')
-    if not (gen / 'layout.json').is_file():
-        sys.exit(f'{gen / "layout.json"} not found: run the generator first')
-
-    layout = read_layout(gen)
-    names = [n for n, _, _ in layout]
-    wanted = args.modules.split(',') if args.modules else names
-    unknown = [m for m in wanted if m not in names]
-    if unknown:
-        sys.exit(f'unknown modules {unknown}; the layout has {names}')
-    linked = [m for m in names if m in wanted]
-    mods = {m: chunk_files(gen, m) for m in linked}
-
     cpus = os.cpu_count() or 1
     budget = min(MEM_BUDGET, int(total_ram() * 0.8))
     jobs = args.jobs or max(1, min(cpus, budget // JOB_MEM))
-    missing = [n for n in names if n not in hashes]
-    if missing:
-        sys.exit(f'{expected}: no exefs_sha256 for {missing}')
-    write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, title_id, short_name,
-                     display_name, port_ver=exp_data.get('port_version'), display_ver=exp_data.get('display_version')))
-    if (paths['romfs'] / 'index.json').is_file():
-        count, size, dt = romfs_index.write(paths['romfs'], out)
-        print(f'romfs index: {count} files, {mib(size)}, {dt:.1f} s')
+    if args.make_runtime_lib:
+        # Runtime library holds no game-derived data: allow building without --gen / layout.json by writing a
+        # synthetic layout.h (MOD_MAIN_BASE + MOD_COUNT) when no generated layout.h is supplied.
+        if not (gen / 'layout.h').is_file():
+            write_if_changed(
+                out / 'layout.h',
+                '// Synthetic layout.h written by tools/build_game.py --make-runtime-lib; no game-derived data.\n'
+                '#pragma once\n'
+                '#define MOD_MAIN_BASE 0x7000000000ull\n'
+                '#define MOD_COUNT 16\n',
+            )
+            gen = out
+        linked, mods = [], {}
     else:
-        romfs_index.write_placeholder(out)
-        print(f'build_game: warning: no {paths["romfs"] / "index.json"}; {EXE} will have no RomFS', file=sys.stderr)
-    copy_romfs_patches(args.version, out)
+        if not (gen / 'layout.json').is_file():
+            sys.exit(f'{gen / "layout.json"} not found: run the generator first')
+
+        layout = read_layout(gen)
+        names = [n for n, _, _ in layout]
+        wanted = args.modules.split(',') if args.modules else names
+        unknown = [m for m in wanted if m not in names]
+        if unknown:
+            sys.exit(f'unknown modules {unknown}; the layout has {names}')
+        linked = [m for m in names if m in wanted]
+        mods = {m: chunk_files(gen, m) for m in linked}
+
+        missing = [n for n in names if n not in hashes]
+        if missing:
+            sys.exit(f'{expected}: no exefs_sha256 for {missing}')
+        write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, title_id, short_name,
+                         display_name, port_ver=exp_data.get('port_version'), display_ver=exp_data.get('display_version')))
+        if (paths['romfs'] / 'index.json').is_file():
+            count, size, dt = romfs_index.write(paths['romfs'], out)
+            print(f'romfs index: {count} files, {mib(size)}, {dt:.1f} s')
+        else:
+            romfs_index.write_placeholder(out)
+            print(f'build_game: warning: no {paths["romfs"] / "index.json"}; {EXE} will have no RomFS', file=sys.stderr)
+        copy_romfs_patches(args.version, out)
     global RUNTIME
     RUNTIME = (args.runtime or RUNTIME).resolve()
     stale = stale_shaders(RUNTIME)

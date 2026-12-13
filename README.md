@@ -4,18 +4,18 @@
 
 # ✦ SteelTemple WildWinds
 
-### The Legend of Zelda: Breath of the Wild — Switch 2 Edition, running natively on Windows PC
+### The Legend of Zelda: Breath of the Wild — Switch 2 Edition, running natively on Windows PC, Linux & Steam Deck
 
 *A native static recompilation of the Nintendo Switch 2 Edition (`v1.9.0`), powered by a **Pure-Rust** toolchain — not an emulator.*
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20%7C%20Steam%20Deck-0078D6?style=for-the-badge&logo=linux&logoColor=white)](#-requirements)
 [![Pure Rust](https://img.shields.io/badge/pipeline-Pure%20Rust%20%28Zero%20Python%20%C2%B7%20Zero%20.NET%29-DEA584?style=for-the-badge&logo=rust&logoColor=black)](#-pure-rust-pipeline)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-pure-rust-pipeline)
 [![Edition](https://img.shields.io/badge/Switch%202%20Edition-v1.9.0-2CE6FF?style=for-the-badge&labelColor=0B151B)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.1.3-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.1.3)
+[![Release](https://img.shields.io/badge/release-0.2.0-F0B44C?style=for-the-badge&labelColor=0B151B)](https://github.com/STS78721/WildWinds/releases/tag/0.2.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](#-credits--licence)
 
-**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-012)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/WildWinds/issues)**
+**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-020)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/WildWinds/issues)**
 
 </div>
 
@@ -25,10 +25,10 @@
 > **No game files are included.** You need your own legally dumped copy of **The Legend of Zelda: Breath of the Wild — Nintendo Switch 2 Edition (`v1.9.0`, Title ID `04007EF00011E001`)** as either a `.nup` container or extracted `ExeFS` and `RomFS` folders. This repository contains only the recompiler, native runtime, launcher, and setup wizard.
 
 > [!NOTE]
-> **What's New in `0.1.3`:** Hotfix for possible frame-rate drops on discrete GPUs (VRAM-to-CPU readbacks now use the GPU copy engine on desktop cards). Builds on the automatic **Vulkan 1.4 Fast-Path** (`hostImageCopy` direct CPU-to-VRAM tiled texture uploads and zero-submit VRAM-to-CPU readbacks, `maintenance5` inline shader modules, `maintenance6`, and zero-copy `indexTypeUint8` byte index buffers) — cutting heavy Hyrule world-load texture-upload spikes by **51%** (`121.2 ms -> 59.3 ms`), lifting Hateno `1% low` FPS by **+11.1%**, cutting `>50 ms` frames by **31%**, and trimming VRAM by ~63 MiB with `0` validation errors and automatic Vulkan 1.3 fallback. Also introduces **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support** for older non-AVX2 processors. If you spot any issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
+> **What's New in `0.2.0`:** Major storage, **native Linux & Steam Deck `x86_64.AppImage`**, full all-vendor graphics/frame-generation/low-latency parity, shader-pipeline, and smoothness milestone! Adds **direct in-place `.nup` RomFS loading (`TOTKRFS2`)** (zero ~16 GB disk duplication when installing from a `.nup`), **native Linux / Steam Deck Pure-Rust AppImage support** (Steam Runtime 3 Sniper glibc 2.31, FFmpeg H.264 cutscenes, and AMD FSR 4.1.2 / 3.1.6 bridge), the complete **all-vendor upscaling, frame-generation & low-latency stack** (**NVIDIA DLSS 4/4.5 + DLSS-G 2×–6× + Reflex**, **AMD FSR 4.1.2 ML & FSR 3.1.6 + AMD Native Vulkan FSR Frame Generation (4.0/3.1) + Anti-Lag 2**, **Intel XeSS 2 + Intel XeSS-FG (DX12 Interop) + Intel XeLL**, **Universal Compute Optical-Flow FG**, **AMD FSR 1.0**, **NVIDIA NIS**, **MAKO**, and **Experimental Pure-Vulkan Frame Warp** — strictly off by default), **100.00% Pure-Rust offline Switch 2 BotW shader prewarming** (with native `Yaz0` decompression, NVN2 `.sharcb` `agl` extraction, and automatic `aoc-1..3` DLC & Switch 2 Upgrade Pack scanning — `1.72%` → **`100.00%`** across `13,286` programs in `1.2 s`) packed automatically into a **single `shader-cache/shader-cache.pack` (`TKSPACK1`)** file (`54,608` loose files → `1` file, `17 ms` boot load), long-session render-target OOM recovery, and permanent fixes for **OLED VRR movement brightness flicker** (eliminating false DLSS camera-cut resets + adding GPU-timestamp-paced `8.33 ms` Optical-Flow FG scanout), **DLSS 4.5 Transformer Gen 2 (`Preset M`) `64×64` black-tile jump flashes**, **red Inventory flash frames**, **pool-bound aliased texture glitches**, and **NVIDIA `nvoglv64` GPL `OpKill` & `IABS` driver crashes**. If you spot any issues, please **[open a GitHub Issue](https://github.com/STS78721/WildWinds/issues)** with your GPU model, driver version, settings, and `logs/botw.log`.
 
 > [!TIP]
-> **Clean Zero-Config Defaults:** SteelTemple WildWinds ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off, `60 FPS` pacing, flicker-free async GPL compilation (`pipe_skip = any`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4 / 4.5, Intel XeSS, Frame Generation, shadows, and controls anytime inside **WildWindsLauncher** or the in-game `F1` menu.
+> **Clean Zero-Config Defaults:** SteelTemple WildWinds ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, tear-free V-Sync (`vk_present = fifo`), AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off, Reflex / Anti-Lag 2 / XeLL Off, Frame Warp (Experimental) Off, `memory = auto` (`mirror` on discrete GPUs, `import` on iGPU/UMA), `60 FPS` pacing, flicker-free async GPL compilation (`pipe_skip = any`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4 / 4.5 + DLSS-G, AMD FSR 4.1.2 ML / 3.1.6 + Native Vulkan FSR FG, Intel XeSS 2 + XeSS-FG + XeLL, NVIDIA NIS, MAKO, Compute Optical-Flow FG, shadows, and controls anytime inside **WildWindsLauncher** or the in-game `F1` menu.
 
 ## 🦀 Pure-Rust Pipeline
 
@@ -39,18 +39,18 @@ flowchart LR
     A["Your Switch 2 v1.9.0 dump<br/>.nup or ExeFS + RomFS"] --> B["st-recomp.exe (Rust)<br/>NUP + DLC/Upgrade Pack unpack<br/>SHA-256 verify · ARM64 → C lifter"]
     B -->|"~2s for 174,354 funcs"| C["Generated C<br/>main · subsdk0 · sdk"]
     C --> D["Bundled LLVM Clang + Ninja<br/>Auto x86-64-v2 / v3 native build"]
-    E["libbotwrt.a (C/C++)<br/>NVN 2 on Vulkan 1.4 / 1.3 Auto · GPL<br/>DLSS / FSR / XeSS / FG · Horizon OS"] --> F["botw.exe ✦"]
+    E["libbotwrt.a (C/C++)<br/>NVN 2 on Vulkan 1.4 / 1.3 Auto · GPL · TOTKRFS2<br/>DLSS 4/4.5 + DLSS-G · FSR 4/3.1 + FSR FG · XeSS + XeSS-FG + XeLL"] --> F["botw.exe ✦"]
     D --> F
-    G["ns2_xlate.exe (Rust)<br/>Ampere SM86 → SPIR-V<br/>live & prewarmed shaders"] --> F
+    G["ns2_xlate.exe (Rust)<br/>Ampere SM86 → SPIR-V<br/>100% prewarm → shader-cache.pack"] --> F
     H["WildWindsLauncher.exe (Rust / egui)<br/>Sheikah Slate UI · Settings · Updater<br/>Mod & Save Manager"] --> B
     H --> F
 ```
 
 | Pipeline Stage | Component | Language | What It Does |
 |---|---|---|---|
-| **Setup & Unpack** | `st-recomp.exe` | **Rust** | Unpacks `.nup` containers (automatically overlaying Switch 1 base RomFS + Switch 2 Edition ExeFS & streaming `aoc-1..3` DLC / Switch 2 Upgrade Packs), verifies all 5 `v1.9.0` ExeFS SHA-256 hashes, packs `romfs.bin` + binary index |
+| **Setup & Direct `.nup`** | `st-recomp.exe` | **Rust** | Indexes `.nup` containers directly in-place (`TOTKRFS2`, zero ~16 GB RomFS duplication, streaming `aoc-1..3` DLC / Switch 2 Upgrade Packs), verifies all 5 `v1.9.0` ExeFS SHA-256 hashes, and supports `TOTKRFS1` folder dumps |
 | **Static ARM64 Lifter** | `st-recomp.exe` (`st-lifter`) | **Rust** | Statically lifts all **174,354** ARM64 functions across `main`, `subsdk0`, and `sdk` to C in **~2 seconds**, compiling automatically for your host CPU (`x86-64-v2` SSE4.2 or `x86-64-v3` AVX2+FMA) |
-| **Shader Compiler** | `ns2_xlate.exe` (`st-sm86-spirv`) | **Rust** | Translates Switch 2 Ampere (`SM86`) shaders (including dynamic `CSMTEST` & cube/array `TLD4` gathers) directly to Vulkan SPIR-V |
+| **Shader Compiler & Pack** | `ns2_xlate.exe` + `st-recomp.exe` | **Rust** | Scans **100.00%** of BotW Switch 2 shaders (`13,286` programs across `Yaz0` packs, NVN2 `.sharcb`, and `aoc-1..3` Upgrade Pack/DLC), compiles SM86 → SPIR-V with NVIDIA `IABS` & `OpKill` safety passes, warms the GPU driver cache, and packs all loose files into a single `shader-cache.pack` (`TKSPACK1`) |
 | **Desktop Launcher** | `WildWindsLauncher.exe` (`egui`) | **Rust** | Instant-boot native GPU-accelerated launcher with animated Sheikah Slate & Hyrule wild-winds banner, full graphics/input settings, built-in updater, and save backup vault |
 | **Setup Wizard** | `Full-Setup-Wizard.exe` | **Native C++ (MSVC)** | Hardened single-EXE user-space installer (no admin required) with animated Sheikah Slate theme and clean in-place upgrades |
 | **Compiled Game & Runtime** | `botw.exe` + `libbotwrt.a` | **Lifted C + C/C++** | Native Windows x86-64 executable with automatic **Vulkan 1.4** fast-path (`hostImageCopy` + `maintenance5/6` + `indexTypeUint8`) and universal SSE4.2 (`x86-64-v2`) runtime library (`0` interpreter, `0` JIT) |
@@ -61,23 +61,23 @@ flowchart LR
 <tr>
 <td width="50%" valign="top">
 
-### ⚡ Automatic Vulkan 1.4 Fast-Path & Decoupled 60 FPS Pacing
-- **Vulkan 1.4 Runtime Fast-Path (`1.3` Auto-Fallback):** Automatically negotiates Vulkan 1.4 on supported drivers to activate **`hostImageCopy`** direct CPU-to-VRAM tiled uploads and zero-submit VRAM-to-CPU readbacks, **`maintenance5`** inline shader modules, **`maintenance6`**, and zero-copy **`indexTypeUint8`** byte index buffers — cutting Hyrule streaming upload spikes by **51%** (`121.2 ms -> 59.3 ms`) with `0` validation errors (disable anytime with `TOTK_VK14=0`).
-- **2-Stage Decoupled Frame Pacing (`16.667 ms` flat):** Dedicated blit and display-flip threads plus vsync-locked NVN acquire timing hold steady 4K gameplay at `0.000 ms` frame-to-frame jitter (`59.98 fps` 1% low) — even with NVIDIA Reflex Boost + Mailbox active.
-- **Zero-Flicker Graphics Pipeline Libraries (`pipe_skip = any`):** Background GPL workers fast-link new pipelines (`0.01 ms`) while guaranteeing full-screen lighting/UI quads and post-menu shadow passes finish within a 50 ms frame budget — zero red flashes or 1-frame shadow flickers on Inventory and Map transitions.
-- **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPUs:** Shipped runtime library targets `x86-64-v2` while `st-recomp.exe` auto-detects AVX2+FMA at build time (`ST_CPU_ARCH=v2|v3` overrideable).
+### ⚡ 100% Shader Prewarm `.pack`, Vulkan 1.4 & Decoupled 60 FPS Pacing
+- **100.00% Offline Shader Prewarm + Single-File `shader-cache.pack` (`TKSPACK1`):** Pure-Rust `st-recomp prewarm-shaders` natively decompresses `Yaz0` archives, extracts Switch 2 NVN2 `.sharcb` shaders, auto-discovers `aoc-1..3` DLC/Upgrade Packs (`TOTKRFS1`), merges existing gameplay answers, warms all `13,774` variants into the GPU driver GPL cache (`0` failures in ~63 s), and folds `54,608` loose files into `1` `shader-cache/shader-cache.pack` (`17 ms` boot load).
+- **Vulkan 1.4 Fast-Path & Frametime Polish:** Automatic Vulkan 1.4 (`maintenance5/6`, `indexTypeUint8`, safe ReBAR/identical-memory guard on `hostImageCopy`, `TOTK_VK14=0` kill switch), piggybacked async `wb_at_fence` readbacks, fence-tracked `pool_fini`, coalesced async save commits, VRAM-aware ASTC BC1 auto-compression, and 2-stage decoupled `16.667 ms` frame pacing.
+- **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPUs:** Shipped `libbotwrt.a` targets `x86-64-v2` (`0` unguarded AVX/BMI instructions) while `st-recomp.exe` auto-detects AVX2+FMA at build time (`ST_CPU_ARCH=v2|v3` overrideable).
 
-### 🖼️ True 4K Canvas + Camera-Motion DLSS 4 / 4.5, FSR & XeSS
+### 🖼️ True 4K Canvas + Complete All-Vendor Upscaling
 Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)`** canvas and HUD, paired with live 3D internal resolution presets (**Native / DLAA 100%**, **Quality 67%**, **Balanced 58%**, **Performance 50%**, **Ultra Performance 33%**):
-- **NVIDIA DLSS Super Resolution & DLAA:** Full-canvas DLSS 4 (Preset K) and DLSS 4.5 (Preset M/L) with live BotW camera motion vectors (`c3` camera UBO + character bias mask), `auto` per-tier model selection, and manual override.
-- **AMD FidelityFX FSR 1.0** with adjustable RCAS sharpening and **Intel XeSS** runtime upscaling.
+- **NVIDIA DLSS 4 (Preset K) & DLSS 4.5 Transformer Gen 2 (Preset M/L):** Fixed premature mid-scene `bloom_start()` triggers (`1×1` exposure & `12×1` sky LUT probes + `c->level == 0`) and camera-cut resets — eliminating `64×64` black-tile jump flashes while anti-aliasing 100% of the lit 3D world with live BotW `c3` camera motion vectors.
+- **AMD FSR 4.1.2 ML & FSR 3.1.6 + Intel XeSS 2:** Full FidelityFX SDK 2.4.0 (`FSR 4.1.2 ML` / `3.1.6` temporal) and Intel XeSS (`libxess.dll`) super-resolution alongside **AMD FSR 1.0** (clean zero-config default), **NVIDIA NIS**, and **MAKO** spatial scalers.
+- **Zero Inventory Red Flashes & Aliased Texture Safety:** Format/size-compatible `slot_resolve()` and inline pool-bound `init_image_now()` eliminate red Inventory flashes and mid-frame split corruption (`0` Vulkan validation errors).
 
 </td>
 <td width="50%" valign="top">
 
-### 🎞️ Smooth 2x–6x Frame Generation, Reflex & Full DLC
-- **Evenly-Paced Frame Generation (`2x`–`6x`):** Optical-flow & DLSS Frame Generation sub-frames are paced uniformly across the full frame period (`16.667 ms` base -> `120 / 180 / 240 / 360 FPS`) with scene-cut black-flicker protection and zero teleport history stalls.
-- **NVIDIA Reflex** / **AMD Anti-Lag 2** low-latency pacing and **Smart Shadow Scaling (`1x`–`4x`)**.
+### 🎞️ All-Vendor Frame Generation, Low Latency & Full DLC
+- **All-Vendor Frame Generation (Live-Switchable):** **NVIDIA DLSS-G (`2×`–`6×`)**, **AMD Native Vulkan FSR Frame Generation (`4.0/3.1` via FidelityFX SDK 2.4.0 proxy swapchain)**, **Intel XeSS-FG (`2×`–`4×` via Vulkan→DX12 interop swapchain)**, and **Universal Compute Optical-Flow FG (`2×`–`4×`)** — all evenly paced with static HUD protection and scene-cut guards.
+- **All-Vendor Low Latency + Experimental Frame Warp:** **NVIDIA Reflex** (`VK_NV_low_latency2`), **AMD Anti-Lag 2** (`VK_AMD_anti_lag`), **Intel XeLL** (`libxell.dll`), and opt-in **Experimental Pure-Vulkan Frame Warp** (off by default), plus **Smart Shadow Scaling (`1x`–`4x`)**.
 - **Automatic Expansion Pass & Switch 2 Upgrade Pack Support:** Multi-mount add-on content (`aoc:` Expansion Pass + `aocup:` Switch 2 Edition high-res Upgrade Pack) is unpacked and indexed automatically from your `.nup` dump.
 
 ### ✦ Bespoke Sheikah Slate Identity, Controls & All 15 Languages
@@ -89,37 +89,36 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 </tr>
 </table>
 
-## 📊 Status (`0.1.3`)
+## 📊 Status (`0.2.0`)
 
 | Area | State |
 |---|---|
-| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.1.3`) |
-| Automatic Vulkan 1.4 fast-path (`hostImageCopy` upload/readback, `maintenance5/6`, `indexTypeUint8`) | ✅ Working (`0` validation errors, auto-fallback to Vulkan 1.3) |
+| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `WildWindsLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.2.0`) |
+| 100.00% offline BotW Switch 2 shader prewarm (`13,286` shaders, `Yaz0` + `aoc-1..3`) + `shader-cache.pack` (`TKSPACK1`) | ✅ Working (`0` failures) |
+| Automatic Vulkan 1.4 fast-path (`maintenance5/6`, `indexTypeUint8`, safe `hostImageCopy` guard) | ✅ Working (`0` validation errors, auto-fallback to Vulkan 1.3) |
 | Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU support | ✅ Working |
 | Boot, menus, Great Plateau, Hateno Village & Hyrule 3D gameplay (decoupled locked 60 FPS) | ✅ Playable |
 | Switch 2 Edition Upgrade Pack (`aocup:`) & Expansion Pass (`aoc:`) multi-mount DLC | ✅ Working |
-| Zero-flicker async GPL shader/pipeline compilation & 64 MiB VMA pools | ✅ Working |
-| Camera-motion NVIDIA DLSS 4 / 4.5, DLAA, AMD FSR 1.0 & Intel XeSS | ✅ Working |
-| Decoupled 4-slot Frame Generation (`2x`–`6x`), Smart Shadows (`1x`–`4x`) & Reflex Boost | ✅ Working |
+| NVIDIA DLSS 4 (Preset K) & DLSS 4.5 Transformer Gen 2 (Preset M/L) + DLSS-G (`2x`–`6x`) + Reflex | ✅ Working (`0` black-tile jump flashes, `0` red Inventory flashes) |
+| AMD FSR 4.1.2 ML / FSR 3.1.6 + AMD Native Vulkan FSR FG (4.0/3.1) + Anti-Lag 2 | ✅ Working (live-verified 2.00× Vulkan swapchain) |
+| Intel XeSS 2 + Intel XeSS-FG (DX12 Interop) + Intel XeLL | ✅ Working (live-verified DX12 interop + XeLL pacing) |
+| Universal Compute Optical-Flow FG, FSR 1.0, NIS, MAKO, Experimental Frame Warp & Smart Shadows (`1x`–`4x`) | ✅ Working |
 | Audio, saves, Amiibo, mods & all 15 languages | ✅ Working |
 | Online services | ❌ Not supported, by design |
 
 ## 🚀 Quick start
 
-**1. Install SteelTemple WildWinds (`0.1.3`)**
+**1. Install or Update SteelTemple WildWinds (`0.2.0`)**
 
-Download **`0.1.3`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.1.3)**:
-- **Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.1.3-Full-Setup-Wizard.exe`** (no administrator rights required).
-- **Portable:** Extract **`SteelTemple-WildWinds-0.1.3-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
-- **Update from `0.1.0` / `0.1.1`:** Use **WildWindsLauncher**'s built-in updater or extract **`SteelTemple-WildWinds-0.1.3-Update.zip`** over your install folder, then click **Update & Relink v0.1.3** to link the updated Vulkan 1.4 & SSE4.2 runtime (saves, DLC, mods, and `botw.ini` stay untouched).
+Download **`0.2.0`** from the **[Releases page](https://github.com/STS78721/WildWinds/releases/tag/0.2.0)**:
+- **Windows Setup Wizard (Recommended):** Run **`SteelTemple-WildWinds-0.2.0-Full-Setup-Wizard.exe`** (no administrator rights required).
+- **Windows Portable:** Extract **`SteelTemple-WildWinds-0.2.0-Portable-StandAlone.zip`** anywhere and launch `WildWindsLauncher.exe`.
+- **Linux / Steam Deck:** Download **`SteelTemple-WildWinds-0.2.0-x86_64.AppImage`**, mark executable (`chmod +x SteelTemple-WildWinds-0.2.0-x86_64.AppImage`), and launch it directly in Desktop Mode or add it to Steam.
+- **Update from `0.1.x`:** Open **WildWindsLauncher** → **Check Updates** → **Update & Relink v0.2.0** (or extract **`SteelTemple-WildWinds-0.2.0-Update.zip`** over your install folder) — saves, DLC packs (`aoc-1..3`), mods, and `botw.ini` stay untouched.
 
-**2. Set up from your Switch 2 Edition `v1.9.0` dump**
+**2. Set up & Prewarm Shaders from your Switch 2 Edition `v1.9.0` dump**
 
-Open **WildWindsLauncher** → **SETUP FROM DUMP**, then choose one of:
-- a **`.nup`** container (Base + Switch 2 Edition `v1.9.0` + optional DLC / Switch 2 Upgrade Pack — all automatically detected and unpacked), or
-- an extracted dump folder (`exefs/` + `romfs/` or `romfs_packed/`).
-
-Click **VERIFY & BUILD BOTW.EXE**. `st-recomp.exe` verifies all 5 Switch 2 `v1.9.0` ExeFS SHA-256 hashes (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk0`), packs RomFS (and any DLC/Upgrade Packs into `aoc-1..3/`), lifts all 3 ARM64 modules (`main`, `subsdk0`, `sdk`) to C in ~2 seconds, and compiles & links `botw.exe` natively via bundled LLVM Clang and Ninja.
+Open **WildWindsLauncher** → **SETUP FROM DUMP**, select your `.nup` container (Base + Switch 2 `v1.9.0` + optional DLC / Switch 2 Upgrade Pack) or extracted `exefs/` + `romfs/` folder, and click **VERIFY & BUILD BOTW.EXE**. Then click **PREWARM SHADERS** to precompile all `13,286` Switch 2 shaders into a single `shader-cache/shader-cache.pack` archive (~63 seconds).
 
 **3. Play:** click **PLAY WILDWINDS** (or launch `botw.exe` directly).
 
@@ -127,7 +126,7 @@ Click **VERIFY & BUILD BOTW.EXE**. `st-recomp.exe` verifies all 5 Switch 2 `v1.9
 
 | | Minimum | Recommended |
 |---|---|---|
-| OS | Windows 10 64-bit | Windows 11 64-bit |
+| OS | Windows 10 64-bit / Linux x86-64 (glibc 2.31+ / SteamOS) | Windows 11 64-bit / Steam Deck / Linux x86-64 |
 | CPU | x86-64 with SSE4.2 (`x86-64-v2`; older Core / Xeon / FX supported) | 8+ cores with AVX2 (`x86-64-v3`, auto-enabled) |
 | GPU | Vulkan 1.3, 8 GB VRAM | Vulkan 1.4-capable NVIDIA RTX 30/40/50 or AMD RX 6000/7000/9000, 12+ GB VRAM |
 | RAM | 16 GB | 32 GB |

@@ -12,6 +12,10 @@
 #include "host.h"
 #include "vk.h"
 #include "vk_dlaa.h"
+#include "vk_framewarp.h"
+#include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "vk_xess.h"
 #include "platform/platform.h"
 
@@ -60,7 +64,7 @@ static void mesa_cache_beside_exe(void) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[24];
+    const char *ext[48];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 16);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = cfg_bool("TOTK_VK_VALIDATION");
@@ -68,27 +72,25 @@ static int create_instance(void) {
         rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
         validate = 0;
     }
-    // The checkpoints also want debug utils, for the device address binding messenger (vk_crumbs.c).
-    int utils = validate;
-    const char *ck = cfg_get("TOTK_GPU_CHECKPOINTS");
-    if (!utils && ck && !strcmp(ck, "1")) {
-        uint32_t ni = 0;
-        vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
-        VkExtensionProperties *ip = calloc(ni ? ni : 1, sizeof *ip);
-        if (ip) {
-            vkEnumerateInstanceExtensionProperties(NULL, &ni, ip);
-            utils = has_ext(ip, ni, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-            free(ip);
-        } else utils = 0;
-    }
-    if (utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    vk_dlaa_instance_exts(ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
-    g_vk.debug_utils = utils;
-    const char *app_name = game_profile()->display_name;
     uint32_t inst_ver = VK_API_VERSION_1_0;
     PFN_vkEnumerateInstanceVersion enum_ver =
         (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
     if (enum_ver) enum_ver(&inst_ver);
+    uint32_t ni = 0;
+    vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
+    VkExtensionProperties *ip = calloc(ni ? ni : 1, sizeof *ip);
+    if (ip) vkEnumerateInstanceExtensionProperties(NULL, &ni, ip);
+    // The checkpoints also want debug utils, for the device address binding messenger (vk_crumbs.c).
+    int utils = validate;
+    const char *ck = cfg_get("TOTK_GPU_CHECKPOINTS");
+    if (!utils && ck && !strcmp(ck, "1") && ip)
+        utils = has_ext(ip, ni, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    vk_dlaa_instance_exts(ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    if (ip) vk_xess_pre_instance(ip, ni, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext), inst_ver);
+    free(ip);
+    g_vk.debug_utils = utils;
+    const char *app_name = game_profile()->display_name;
     const char *vk14_env = cfg_get("TOTK_VK14");
     int want_vk14 = !(vk14_env && !strcmp(vk14_env, "0"));
     uint32_t app_api = (want_vk14 && inst_ver >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
@@ -203,15 +205,32 @@ static int pick_device(void) {
     free(pd);
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &g_vk.mem_props);
+    {
+        VkPhysicalDeviceIDProperties idp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 idp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &idp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &idp2);
+        if (idp.deviceLUIDValid) {
+            memcpy(g_vk.device_luid, idp.deviceLUID, sizeof g_vk.device_luid);
+            g_vk.device_luid_valid = 1;
+        }
+    }
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, NULL);
     VkQueueFamilyProperties *qp = calloc(nq ? nq : 1, sizeof *qp);
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
     g_vk.gfx_family = find_gfx_family(g_vk.phys, qp, nq);
     g_vk.xfer_family = g_vk.gfx_family;
+    g_vk.compute_family = g_vk.gfx_family;
+    g_vk.present_family = g_vk.gfx_family;
+    g_vk.acquire_family = g_vk.gfx_family;
     for (uint32_t i = 0; i < nq; i++)   // a family that does transfer only (async DMA engine)
         if ((qp[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
             g_vk.xfer_family = i;
+            break;
+        }
+    for (uint32_t i = 0; i < nq; i++)   // a dedicated compute family (async compute engine)
+        if ((qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            g_vk.compute_family = i;
             break;
         }
     free(qp);
@@ -261,6 +280,15 @@ typedef struct {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pei;
     VkPhysicalDeviceImageCompressionControlFeaturesEXT icc;
     VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc;
+#ifdef VK_KHR_compute_shader_derivatives
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd;
+#endif
+#ifdef VK_KHR_cooperative_matrix
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop;
+#endif
+#ifdef VK_AMD_device_coherent_memory
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD amd_coh;
+#endif
 } FeatureChain;
 
 static int create_device(void) {
@@ -333,6 +361,37 @@ static int create_device(void) {
         g_vk.has_amd_antilag = 1;
         ext[n_ext++] = "VK_AMD_anti_lag";
     }
+#ifdef _WIN32
+    if (has_ext(ep, ne, "VK_KHR_external_memory_win32")) {
+        g_vk.has_ext_mem_win32 = 1;
+        ext[n_ext++] = "VK_KHR_external_memory_win32";
+    }
+    if (has_ext(ep, ne, "VK_KHR_external_semaphore_win32")) {
+        g_vk.has_ext_sem_win32 = 1;
+        ext[n_ext++] = "VK_KHR_external_semaphore_win32";
+    }
+#endif
+#ifdef VK_KHR_compute_shader_derivatives
+    if (has_ext(ep, ne, "VK_KHR_compute_shader_derivatives")) {
+        ext[n_ext++] = "VK_KHR_compute_shader_derivatives";
+        CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
+    } else if (has_ext(ep, ne, "VK_NV_compute_shader_derivatives")) {
+        ext[n_ext++] = "VK_NV_compute_shader_derivatives";
+        CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV);
+    }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+    if (has_ext(ep, ne, "VK_KHR_cooperative_matrix")) {
+        ext[n_ext++] = "VK_KHR_cooperative_matrix";
+        CHAIN(coop, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+    }
+#endif
+#ifdef VK_AMD_device_coherent_memory
+    if (has_ext(ep, ne, "VK_AMD_device_coherent_memory")) {
+        ext[n_ext++] = "VK_AMD_device_coherent_memory";
+        CHAIN(amd_coh, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD);
+    }
+#endif
     // NVIDIA's counterpart, opt-in because every pipeline bind then carries a checkpoint command.
     {
         const char *e = cfg_get("TOTK_GPU_CHECKPOINTS");
@@ -353,6 +412,9 @@ static int create_device(void) {
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     if (g_vk.gpu_is_nvidia && !g_vk.validation)
         vk_dlaa_device_exts(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_fsr4_pre_device(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_pre_device(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_device_features(g_vk.instance, g_vk.phys, &c->f2.pNext);
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
         ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -427,26 +489,61 @@ static int create_device(void) {
                has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && lr_feat);
     }
 
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi[2] = {
-        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = 1,
-         .pQueuePriorities = &prio}};
+    uint32_t nqf = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nqf, NULL);
+    VkQueueFamilyProperties *qfp = calloc(nqf ? nqf : 1, sizeof *qfp);
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nqf, qfp);
+    uint32_t gfx_qcap = (g_vk.gfx_family < nqf) ? qfp[g_vk.gfx_family].queueCount : 1;
+    uint32_t comp_qcap = (g_vk.compute_family != g_vk.gfx_family && g_vk.compute_family < nqf) ? qfp[g_vk.compute_family].queueCount : 0;
+    int comp_presentable = (comp_qcap > 0) && (qfp[g_vk.compute_family].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                           gfx_window_vk_presentable(g_vk.instance, g_vk.phys, g_vk.compute_family);
+    free(qfp);
+
+    uint32_t gfx_qcount = gfx_qcap >= 4 ? 4 : gfx_qcap >= 3 ? 3 : gfx_qcap >= 2 ? 2 : 1;
+    uint32_t comp_qcount = 0;
+    if (comp_qcap > 0) {
+        if (gfx_qcount == 1 && comp_presentable && comp_qcap >= 3) comp_qcount = 3;
+        else if (gfx_qcount == 1 && comp_presentable && comp_qcap >= 2) comp_qcount = 2;
+        else comp_qcount = 1;
+    }
+
+    float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    VkDeviceQueueCreateInfo qi[3] = {
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = gfx_qcount,
+         .pQueuePriorities = prio}};
     uint32_t nqi = 1;
     if (g_vk.xfer_family != g_vk.gfx_family) {
-        qi[1] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                          .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
-        nqi = 2;
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = prio};
+    }
+    if (comp_qcount > 0) {
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_vk.compute_family, .queueCount = comp_qcount,
+                                              .pQueuePriorities = prio};
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+    vk_fsr4_post_device(g_vk.phys, g_vk.device);
+    vk_fsr_fg_post_device(g_vk.phys, g_vk.device);
+    vk_xess_post_device(g_vk.instance, g_vk.phys, g_vk.device);
     if (g_vk.has_depth_bias_control) {
         g_vk.cmd_set_depth_bias2 =
             (PFN_vkCmdSetDepthBias2EXT)vkGetDeviceProcAddr(g_vk.device, "vkCmdSetDepthBias2EXT");
         if (!g_vk.cmd_set_depth_bias2) g_vk.has_depth_bias_control = 0;
     }
+    uint64_t hic_rebar_mib = 0;
+    for (uint32_t mi = 0; mi < g_vk.mem_props.memoryTypeCount; mi++) {
+        VkMemoryPropertyFlags mf = g_vk.mem_props.memoryTypes[mi].propertyFlags;
+        if ((mf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+            (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            uint64_t mib = g_vk.mem_props.memoryHeaps[g_vk.mem_props.memoryTypes[mi].heapIndex].size >> 20;
+            if (mib > hic_rebar_mib) hic_rebar_mib = mib;
+        }
+    }
+    int hic_identical_mem = 0;
     if (g_vk.has_host_image_copy) {
         g_vk.copy_memory_to_image =
             (PFN_vkCopyMemoryToImage)vkGetDeviceProcAddr(g_vk.device, "vkCopyMemoryToImage");
@@ -458,6 +555,7 @@ static int create_device(void) {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES};
         VkPhysicalDeviceProperties2 hp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hicp};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &hp2);
+        hic_identical_mem = (hicp.identicalMemoryTypeRequirements == VK_TRUE);
         int general_dst = 0, general_src = 0;
         VkImageLayout *dl = hicp.copyDstLayoutCount ? calloc(hicp.copyDstLayoutCount, sizeof *dl) : NULL;
         VkImageLayout *sl = hicp.copySrcLayoutCount ? calloc(hicp.copySrcLayoutCount, sizeof *sl) : NULL;
@@ -472,24 +570,62 @@ static int create_device(void) {
             free(dl);
             free(sl);
         }
-        if (!general_dst || !g_vk.copy_memory_to_image || !g_vk.transition_image_layout)
+        int is_igpu = (hp2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        // Discrete GPUs where HOST_TRANSFER_BIT alters image memory types (identicalMemoryTypeRequirements == VK_FALSE,
+        // e.g. NVIDIA Windows drivers) force images out of the pre-allocated DEVICE_LOCAL texture pool onto PCIe BAR /
+        // system RAM. Gate host_image_copy on iGPUs or discrete GPUs with identical memory types + full ReBAR + no DLAA/DLSS interposer.
+        int hic_want = is_igpu || (hic_identical_mem && hic_rebar_mib >= 512 && !vk_dlaa_wanted());
+        const char *hic_env = cfg_get("TOTK_VK14_HOST_COPY");
+        if (hic_env && *hic_env) hic_want = (*hic_env != '0');
+        if (!general_dst || !g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !hic_want)
             g_vk.has_host_image_copy = 0;
         // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
         // but uncached PCIe reads on discrete GPUs stall on multi-MiB readbacks.
-        int rb_want = (hp2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-        const char *rb_env = getenv("TOTK_VK14_HOST_READBACK");
+        int rb_want = is_igpu;
+        const char *rb_env = cfg_get("TOTK_VK14_HOST_READBACK");
         if (rb_env && *rb_env) rb_want = (*rb_env != '0');
         if (g_vk.has_host_image_copy && general_src && g_vk.copy_image_to_memory && rb_want)
             g_vk.has_host_image_copy_src = 1;
     }
-    rt_log("vk: Vulkan %u.%u %s (maintenance5=%d, maintenance6=%d, host_image_copy=%d, host_readback=%d, index_type_uint8=%d)",
+    rt_log("vk: Vulkan %u.%u %s (maintenance5=%d, maintenance6=%d, host_image_copy=%d, identical_mem=%d, rebar=%llu MiB, host_readback=%d, index_type_uint8=%d)",
            VK_API_VERSION_MAJOR(g_vk.api_version), VK_API_VERSION_MINOR(g_vk.api_version),
            use_vk14 ? "fast-path active" : "baseline",
            g_vk.has_maintenance5, g_vk.has_maintenance6, g_vk.has_host_image_copy,
+           hic_identical_mem, (unsigned long long)hic_rebar_mib,
            g_vk.has_host_image_copy_src, g_vk.has_index_type_uint8);
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
+    // Dedicated present / acquire / async-compute queues for AMD native Vulkan FSR Frame Generation (zero gfx_queue contention).
+    if (gfx_qcount >= 2) {
+        g_vk.present_family = g_vk.gfx_family;
+        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &g_vk.present_queue);
+    } else if (comp_qcount >= 2 && comp_presentable) {
+        g_vk.present_family = g_vk.compute_family;
+        vkGetDeviceQueue(g_vk.device, g_vk.compute_family, 1, &g_vk.present_queue);
+    } else {
+        g_vk.present_family = g_vk.gfx_family;
+        g_vk.present_queue = g_vk.gfx_queue;
+    }
+    if (gfx_qcount >= 3) {
+        g_vk.acquire_family = g_vk.gfx_family;
+        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 2, &g_vk.acquire_queue);
+    } else if (comp_qcount >= 3 && comp_presentable) {
+        g_vk.acquire_family = g_vk.compute_family;
+        vkGetDeviceQueue(g_vk.device, g_vk.compute_family, 2, &g_vk.acquire_queue);
+    } else {
+        g_vk.acquire_family = g_vk.gfx_family;
+        g_vk.acquire_queue = g_vk.gfx_queue;
+    }
+    if (comp_qcount >= 1) {
+        vkGetDeviceQueue(g_vk.device, g_vk.compute_family, 0, &g_vk.compute_queue);
+    } else if (gfx_qcount >= 4) {
+        g_vk.compute_family = g_vk.gfx_family;
+        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 3, &g_vk.compute_queue);
+    } else {
+        g_vk.compute_family = g_vk.gfx_family;
+        g_vk.compute_queue = g_vk.gfx_queue;
+    }
 
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &emh};
@@ -525,8 +661,12 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
+    if (g_vk.device) vk_framewarp_release();
     if (g_vk.device) vk_dlaa_release();
-    if (g_vk.device) vk_xess_release();
+    if (g_vk.device) vk_fsr_fg_release();
+    if (g_vk.device) vk_fsr4_shutdown(&g_vk);
+    if (g_vk.device) vk_xess_shutdown(&g_vk);
+    if (g_vk.device) vk_xefg_shutdown(&g_vk);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
@@ -553,7 +693,6 @@ int vk_init(void) {
             g_ready = 1;
             vk_headroom_start();
             vk_dlaa_init();
-            vk_xess_init();
         }
         else destroy_all();
     }

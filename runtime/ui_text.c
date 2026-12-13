@@ -39,8 +39,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_LOW] = "Low", [UI_MENU_RUMBLE_NORMAL] = "Normal", [UI_MENU_RUMBLE_STRONG] = "Strong",
     [UI_MENU_CONSOLE_MODE_DESC] = "Plays the game as on a docked Switch 2 (TV) or in handheld mode. The game picks its own resolution and detail for each mode.",
     [UI_MENU_FRAME_LIMIT_DESC] = "The game runs at 60 frames per second on the console. 30 halves the GPU load.",
-    [UI_MENU_MEMORY_MODE_DESC] = "How the GPU reads the game's memory. Import is fastest on discrete GPUs; Mirror copies modified ranges.",
-    [UI_MENU_MEMORY_IMPORT_REC] = "Import (recommended)",
+    [UI_MENU_MEMORY_MODE_DESC] = "How the GPU reads the game's memory. Automatic uses Mirror (VRAM) on discrete GPUs and Import on iGPU / UMA.",
+    [UI_MENU_MEMORY_IMPORT_REC] = "Import (iGPU / UMA)",
     [UI_MENU_GPU_DESC_RESTART] = "The graphics card that draws the game.",
     [UI_MENU_HINT_OK] = "OK", [UI_MENU_HINT_BACK] = "Back",
     [UI_MENU_THEME] = "Menu theme",
@@ -107,7 +107,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALE_PRESET_DESC] = "Live 3D render scale upscaled to Output resolution (no restart): "
                                     "DLAA / Native 100%, Quality 67% (1440p->4K), Balanced 58%, Performance 50% (1080p->4K), Ultra Performance 33%.",
     [UI_MENU_FG_MODE] = "Frame Generation",
-    [UI_MENU_FG_MODE_DESC] = "Synthesizes GPU optical-flow intermediate frames between rendered game frames to multiply display smoothness on any Vulkan 1.3 GPU, with static HUD protection and scene-cut guards.",
+    [UI_MENU_FG_MODE_DESC] = "Multiplies display smoothness using AMD Native Vulkan FSR Frame Generation (4.0/3.1), Intel XeSS-FG (DX12 Interop), NVIDIA DLSS Frame Gen, or GPU optical-flow interpolation with static HUD protection and scene-cut guards.",
     [UI_MENU_FG_MULT] = "Frame Gen multiplier",
     [UI_MENU_FG_MULT_DESC] = "Output frames per rendered game frame (2x = 120 FPS, 3x = 180 FPS, 4x = 240 FPS; 6x = 360 FPS Multi-Frame Gen on RTX 50-series GPUs).",
     [UI_MENU_FG_STILL] = "HUD & static pixel guard",
@@ -128,9 +128,18 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_ANTILAG2] = "AMD Anti-Lag 2",
     [UI_MENU_ANTILAG2_DESC] = "Synchronises CPU frame pacing with GPU execution via VK_AMD_anti_lag to minimize click-to-photon "
                               "latency on AMD Radeon GPUs.",
+    [UI_MENU_FSR4_MODEL] = "FSR 4 neural model",
+    [UI_MENU_FSR4_MODEL_DESC] = "AMD FSR 4.1.2 model selection: Auto (FP8 on RDNA 4, INT8 on RDNA 3/2, INT8 Lite on "
+                                "NVIDIA/Intel/Steam Deck) or force INT8 Lite for lower VRAM and compute overhead.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Experimental)",
+    [UI_MENU_FRAMEWARP_DESC] = "Experimental pure-Vulkan late camera reprojection (~0.09 ms at 4K) that works on NVIDIA, "
+                               "AMD, Intel, and Steam Deck with zero external DLLs. Off by default.",
+    [UI_MENU_FRAMEWARP_MODE] = "Frame Warp mode (Experimental)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Which late-latched input drives experimental Frame Warp: Auto (camera/mouse), "
+                                    "Right Stick, Left Stick, or Demo sweep.",
     [UI_MENU_XELL] = "Intel Xe Low Latency (XeLL)",
-    [UI_MENU_XELL_DESC] = "Intel Xe Low Latency frame pacing for Intel Arc and Iris Xe graphics. Dynamically synchronizes "
-                          "render dispatch and presentation to reduce click-to-photon latency.",
+    [UI_MENU_XELL_DESC] = "Intel Xe Low Latency (libxell.dll) frame pacing via D3D12 interop. Synchronizes simulation, "
+                          "render submission, and presentation to reduce input latency; automatically engaged with Intel XeSS Frame Gen.",
     [UI_MENU_XESS_QUALITY] = "Intel XeSS Quality Preset",
     [UI_MENU_XESS_QUALITY_DESC] = "Picks the Intel XeSS super sampling mode: Ultra Quality Plus (1.3x), Ultra Quality (1.5x), "
                                   "Quality (1.7x), Balanced (2.0x), Performance (2.3x), Ultra Performance (3.0x), or Native AA (1.0x). "
@@ -334,7 +343,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_ASTC_AUTO] = "Automatic", [UI_MENU_ASTC_GPU] = "GPU shader", [UI_MENU_ASTC_NATIVE] = "Native",
     [UI_MENU_ASTC_CPU] = "CPU",
     [UI_MENU_MEMORY] = "GPU memory mode", [UI_MENU_MEMORY_DESC] = "How game memory is shared with the GPU.",
-    [UI_MENU_MEMORY_AUTO] = "Automatic", [UI_MENU_MEMORY_IMPORT] = "Import", [UI_MENU_MEMORY_MIRROR] = "Mirror",
+    [UI_MENU_MEMORY_AUTO] = "Automatic", [UI_MENU_MEMORY_IMPORT] = "Import (iGPU / UMA)", [UI_MENU_MEMORY_MIRROR] = "Mirror",
     [UI_MENU_MEMORY_VERIFY] = "Verify",
     [UI_MENU_TEX_ALIAS] = "Texture aliasing", [UI_MENU_TEX_ALIAS_DESC] = "A new texture created over a live texture's memory starts with that content instead of empty.",
     [UI_MENU_TEX_VRAM_PRESSURE] = "Texture memory limit", [UI_MENU_TEX_VRAM_PRESSURE_DESC] = "Percent of video memory above which textures the game released are dropped (they come back from storage when used again). 0 keeps them.",
@@ -504,7 +513,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_CONSOLE_MODE_DESC] = "Режим консоли Switch 2: ТВ (док-станция) или портативный.",
     [UI_MENU_FRAME_LIMIT_DESC] = "Ограничение частоты кадров (на консоли — 60 к/с).",
     [UI_MENU_MEMORY_MODE_DESC] = "Способ доступа GPU к памяти игры.",
-    [UI_MENU_MEMORY_IMPORT_REC] = "Импорт (рекомендуется)",
+    [UI_MENU_MEMORY_IMPORT_REC] = "Импорт (iGPU / UMA)",
     [UI_MENU_GPU_DESC_RESTART] = "Видеокарта для отрисовки игры.",
     [UI_MENU_HINT_OK] = "OK", [UI_MENU_HINT_BACK] = "Назад",
     [UI_MENU_THEME] = "Тема меню",
@@ -745,7 +754,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_ASTC_AUTO] = "Автоматически", [UI_MENU_ASTC_GPU] = "Шейдер GPU", [UI_MENU_ASTC_NATIVE] = "Аппаратно",
     [UI_MENU_ASTC_CPU] = "Процессор",
     [UI_MENU_MEMORY] = "Режим памяти GPU", [UI_MENU_MEMORY_DESC] = "Как память игры передаётся видеокарте.",
-    [UI_MENU_MEMORY_AUTO] = "Автоматически", [UI_MENU_MEMORY_IMPORT] = "Импорт", [UI_MENU_MEMORY_MIRROR] = "Зеркало",
+    [UI_MENU_MEMORY_AUTO] = "Автоматически", [UI_MENU_MEMORY_IMPORT] = "Импорт (iGPU / UMA)", [UI_MENU_MEMORY_MIRROR] = "Зеркало",
     [UI_MENU_MEMORY_VERIFY] = "Проверка",
     [UI_MENU_TEX_ALIAS] = "Наследование содержимого текстур", [UI_MENU_TEX_ALIAS_DESC] = "Новая текстура поверх памяти живой текстуры получает её содержимое, а не пустую.",
     [UI_MENU_TEX_VRAM_PRESSURE] = "Предел памяти текстур", [UI_MENU_TEX_VRAM_PRESSURE_DESC] = "Процент видеопамяти, выше которого освобождённые игрой текстуры удаляются (при повторном использовании загружаются снова). 0 — не удалять.",
@@ -813,7 +822,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_FRAME_GEN] = "Генерация кадров",
     [UI_MENU_FRAME_GEN_DESC] = "Включает GPU-интерполяцию кадров оптическим потоком.",
     [UI_MENU_FG_MODE] = "Генерация кадров",
-    [UI_MENU_FG_MODE_DESC] = "Создаёт промежуточные кадры с помощью оптического потока GPU и защитой статичного интерфейса.",
+    [UI_MENU_FG_MODE_DESC] = "Повышает плавность изображения с помощью нативной AMD FSR Frame Generation (4.0/3.1 Vulkan), Intel XeSS-FG (DX12 Interop), NVIDIA DLSS Frame Gen или GPU-интерполяции оптическим потоком с защитой статичного интерфейса.",
     [UI_MENU_FG_MULT] = "Множитель генерации кадров",
     [UI_MENU_FG_MULT_DESC] = "Число выводимых кадров на один кадр игры (2x, 3x, 4x).",
     [UI_MENU_FG_STILL] = "Защита интерфейса (HUD)",
@@ -832,8 +841,16 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_REFLEX_DESC] = "Синхронизирует ЦП и GPU через VK_NV_low_latency2 для минимальной задержки ввода.",
     [UI_MENU_ANTILAG2] = "AMD Anti-Lag 2",
     [UI_MENU_ANTILAG2_DESC] = "Синхронизирует ЦП и GPU через VK_AMD_anti_lag на видеокартах AMD.",
+    [UI_MENU_FSR4_MODEL] = "Нейросетевая модель FSR 4",
+    [UI_MENU_FSR4_MODEL_DESC] = "Выбор модели AMD FSR 4.1.2: Авто (FP8 на RDNA 4, INT8 на RDNA 3/2, INT8 Lite на "
+                                "NVIDIA/Intel/Steam Deck) или принудительно INT8 Lite.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Экспериментально)",
+    [UI_MENU_FRAMEWARP_DESC] = "Экспериментальная поздняя репроекция камеры на чистом Vulkan (~0,09 мс в 4K) на "
+                               "NVIDIA, AMD, Intel и Steam Deck без сторонних DLL. По умолчанию выключено.",
+    [UI_MENU_FRAMEWARP_MODE] = "Режим Frame Warp (Экспериментально)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Какой ввод управляет экспериментальным Frame Warp: Авто, правый стик, левый стик или демо.",
     [UI_MENU_XELL] = "Intel Xe Low Latency (XeLL)",
-    [UI_MENU_XELL_DESC] = "Снижает задержку ввода на графике Intel Arc и Iris Xe.",
+    [UI_MENU_XELL_DESC] = "Снижение задержки Intel XeLL (libxell.dll) через мост D3D12; автоматически включается с Intel XeSS Frame Gen.",
     [UI_MENU_XESS_QUALITY] = "Режим качества Intel XeSS",
     [UI_MENU_XESS_QUALITY_DESC] = "Выбор пресета масштабирования Intel XeSS.",
     [UI_MENU_FXAA] = "Игровое сглаживание (FXAA)",

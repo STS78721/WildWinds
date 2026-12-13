@@ -28,6 +28,9 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_fg.h"
+#include "vk_framewarp.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "platform/platform.h"
 
 #define FRAMES 8
@@ -113,6 +116,7 @@ double gfx_window_refresh_hz(void) { return plat_cas32(&g_rate_mhz, 0, 0) / 1000
 // ---- swapchain and present state (g_pl)
 static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
+static int g_sc_is_fsr_fg;                  // 1 when g_sc is an AMD FidelityFX FrameInterpolationSwapChainVK
 static VkFormat g_sc_fmt;
 static VkExtent2D g_sc_ext;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
@@ -130,6 +134,28 @@ static VkQueryPool g_ts_pool;
 static int g_ts_state;   // 0 not set up, 1 ready, -1 no timestamps
 static float g_ts_period;
 static uint8_t g_ts_on[FRAMES];
+static uint8_t g_ts_is_fg[FRAMES];
+static volatile uint64_t g_fg_gpu_ns;   // smoothed EMA of optical-flow FG GPU time for OLED-safe flip pacing
+
+static void present_ts_consume(VkCtx *c, unsigned slot) {
+    if (!g_ts_on[slot]) return;
+    uint64_t tv[2];
+    if (g_ts_pool && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
+                                           VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0]) {
+        uint64_t ns = (uint64_t)((double)(tv[1] - tv[0]) * g_ts_period);
+        if (perf_gpu_timing()) perf_present_gpu(ns);
+        if (g_ts_is_fg[slot] && ns <= 10000000ull) {
+            uint64_t capped = ns > 4000000ull ? 4000000ull : ns;
+            uint64_t prev = __atomic_load_n(&g_fg_gpu_ns, __ATOMIC_RELAXED);
+            uint64_t next = prev ? (prev * 7ull + capped) / 8ull : capped;
+            __atomic_store_n(&g_fg_gpu_ns, next, __ATOMIC_RELAXED);
+        }
+    }
+    g_ts_on[slot] = 0;
+    g_ts_is_fg[slot] = 0;
+}
+
+uint64_t vk_present_fg_gpu_ns(void) { return __atomic_load_n(&g_fg_gpu_ns, __ATOMIC_RELAXED); }
 static unsigned g_frame;
 static int g_capture;
 static VkBuffer g_cap_buf;
@@ -137,10 +163,20 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
-typedef struct { uint32_t idx; uint64_t pid; } PendingFlip;
+typedef struct {
+    uint32_t idx;
+    uint64_t pid;
+    int xefg_mode;
+    uint32_t xefg_slot;
+    uint64_t xefg_sig_val;
+    int xefg_reset;
+    float xefg_dt_ms;
+} PendingFlip;
 static PendingFlip g_pending_flips[MAX_IMAGES]; // swapchain images submitted by vk_present_blit* and awaiting flip
 static int g_pending_flip_n;
 static uint64_t g_sc_gen;                       // incremented whenever pending flips are flushed or swapchain rebuilt
+static int g_xefg_mode;                         // 1: Intel XeSS-FG DXGI swapchain owns HWND; 0: Vulkan VkSwapchainKHR
+static uint64_t g_xefg_last_ns;
 static int g_fg_hist_ready;      // 1 when vk_fg_capture_record has >=2 valid real frames for optical-flow interpolation
 static int g_last_overlay;       // 1 when the last real frame drew the ImGui overlay (re-drawn on FG frames too)
 
@@ -253,6 +289,7 @@ void vk_upscaler_log(const char *fmt, ...) {
 
 static void reflex_apply_locked(void);
 static void antilag_apply_locked(void);
+static void xell_apply_locked(void);
 static void fg_apply_locked(void);
 
 // Present path (g_pl held): a settings change (cfg_version) reaches the window thread, which applies a changed size or
@@ -275,6 +312,9 @@ static void window_settings_live(void) {
     reflex_apply_locked();
     antilag_apply_locked();
     fg_apply_locked();
+    xell_apply_locked();
+    if (started && vk_xefg_wanted() != g_xefg_mode) plat_xchg32(&g_dirty, 1);
+    if (g_xefg_mode) vk_xefg_set_mult(vk_fg_active_multiplier());
     started = 1;
 }
 
@@ -309,7 +349,7 @@ static int reflex_mode_from_cfg(void) {
 
 static void reflex_apply_locked(void) {
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_sc) return;
+    if (!c || !c->has_nv_reflex || !g_sc || g_sc_is_fsr_fg) return;
     if (!g_reflex_set_mode) {
         g_reflex_set_mode = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(c->device, "vkSetLatencySleepModeNV");
         g_reflex_sleep = (PFN_vkLatencySleepNV)vkGetDeviceProcAddr(c->device, "vkLatencySleepNV");
@@ -353,10 +393,18 @@ int vk_reflex_active(void) { return vk_has_reflex() && __atomic_load_n(&g_reflex
 static struct { uint64_t id, start_ns; } g_lat_start[LAT_RING];
 static struct { uint64_t n, ns, presents; } g_lat;
 
-uint64_t vk_reflex_frame_begin(void) {
-    uint64_t id = __atomic_add_fetch(&g_reflex_frame_next, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_reflex_frame, id, __ATOMIC_RELAXED);
+uint64_t vk_reflex_frame_reserve(void) {
+    return __atomic_add_fetch(&g_reflex_frame_next, 1, __ATOMIC_RELAXED);
+}
+
+void vk_reflex_frame_publish(uint64_t id) {
+    __atomic_store_n(&g_reflex_frame, id, __ATOMIC_RELEASE);
     if (rt_trace & RT_TRACE_PERF) g_lat_start[id % LAT_RING].start_ns = kern_now_ns(), g_lat_start[id % LAT_RING].id = id;
+}
+
+uint64_t vk_reflex_frame_begin(void) {
+    uint64_t id = vk_reflex_frame_reserve();
+    vk_reflex_frame_publish(id);
     return id;
 }
 
@@ -366,7 +414,7 @@ static void latency_note(VkCtx *c, uint64_t pid) {
     if (g_lat_start[pid % LAT_RING].id == pid) g_lat.n++, g_lat.ns += kern_now_ns() - g_lat_start[pid % LAT_RING].start_ns;
     if (++g_lat.presents % LAT_EVERY) return;
     char drv[200] = "";
-    if (g_reflex_mode > 0 && g_sc) {
+    if (g_reflex_mode > 0 && g_sc && !g_sc_is_fsr_fg) {
         if (!g_reflex_timings) g_reflex_timings = (PFN_vkGetLatencyTimingsNV)vkGetDeviceProcAddr(c->device, "vkGetLatencyTimingsNV");
         static VkLatencyTimingsFrameReportNV rep[64];
         VkGetLatencyMarkerInfoNV gi = {.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
@@ -401,17 +449,18 @@ void vk_reflex_submit_frame(uint64_t id) { t_reflex_submit = id; }
 uint64_t vk_reflex_submit_id(void) { return t_reflex_submit ? t_reflex_submit : vk_reflex_frame(); }
 
 void vk_reflex_present_frame(uint64_t id) {
-    if (!vk_has_reflex() && !(rt_trace & RT_TRACE_PERF)) return;
+    if (!vk_has_reflex() && !vk_xell_active() && !vk_xefg_active() && !(rt_trace & RT_TRACE_PERF)) return;
     plat_rmutex_lock(&g_pl);
     g_blit_pid = id;
     plat_rmutex_unlock(&g_pl);
 }
 
 void vk_reflex_marker(int marker, uint64_t pid) {
+    if (pid) vk_xell_marker((uint32_t)pid, marker);
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || !pid) return;
+    if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || g_sc_is_fsr_fg || !pid) return;
     plat_rmutex_lock(&g_pl);
-    if (g_sc && g_reflex_marker) {
+    if (g_sc && !g_sc_is_fsr_fg && g_reflex_marker) {
         VkSetLatencyMarkerInfoNV mi = {
             .sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
             .presentID = pid,
@@ -424,7 +473,7 @@ void vk_reflex_marker(int marker, uint64_t pid) {
 
 void vk_reflex_sleep(void) {
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
+    if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc || g_sc_is_fsr_fg) return;
     uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
     VkLatencySleepInfoNV si = {
         .sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV,
@@ -433,7 +482,7 @@ void vk_reflex_sleep(void) {
     };
     VkResult r = VK_ERROR_INITIALIZATION_FAILED;
     plat_rmutex_lock(&g_pl);
-    if (g_sc) r = g_reflex_sleep(c->device, g_sc, &si);
+    if (g_sc && !g_sc_is_fsr_fg) r = g_reflex_sleep(c->device, g_sc, &si);
     plat_rmutex_unlock(&g_pl);
     if (r == VK_SUCCESS) {
         VkSemaphoreWaitInfo wi = {
@@ -491,6 +540,18 @@ void vk_antilag_sleep(void) {
     g_antilag_update(c->device, &ad);
 }
 
+static void xell_apply_locked(void) {
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    const char *xv = cfg_value("TOTK_XELL");
+    int want = (xv && (!strcmp(xv, "on") || !strcmp(xv, "1") || !strcmp(xv, "boost"))) ||
+               vk_xefg_active() || vk_xefg_wanted();
+    // Leave minimumIntervalUs=0 so XeLL performs pure low-latency queue pacing without fighting DXGI Present(1,0)
+    // vblank alignment (e.g. a 17.24 ms sleep on a 120 Hz fixed/windowed display would snap 60->30 real fps).
+    // The guest frame pacer (nvn_api_obj.c) enforces TOTK_FPS_LIMIT directly.
+    vk_xell_update(c, want, 0);
+}
+
 // ---- GPU Optical-Flow Frame Generation (Compute Optical Flow / FSR 3 FG / DLSS FG / XeFG)
 static int g_fg_mult = 1;
 static char g_fg_logged[160];
@@ -502,6 +563,7 @@ static void fg_apply_locked(void) {
     const char *explicit_mode = cfg_get("TOTK_FG_MODE");
     const char *mult_s = cfg_value("TOTK_FG_MULT");
     int prev_mult = __atomic_load_n(&g_fg_mult, __ATOMIC_RELAXED);
+    int want_fsr_fg = vk_fsr_fg_wanted() && vk_fsr_fg_available();
     if (!mode || !*mode || !strcmp(mode, "off")) {
         const char *fg_en = (!explicit_mode || !*explicit_mode) ? cfg_value("TOTK_FRAME_GEN") : NULL;
         if (fg_en && (!strcmp(fg_en, "1") || !strcmp(fg_en, "on"))) {
@@ -514,38 +576,49 @@ static void fg_apply_locked(void) {
                 snprintf(g_fg_logged, sizeof g_fg_logged, "off");
                 vk_upscaler_log("FG: Frame Generation -> OFF");
             }
-            if (prev_mult > 1 && g_sc && !strcmp(cfg_value("TOTK_VK_PRESENT"), "fifo"))
+            if (g_sc && (g_sc_is_fsr_fg || (prev_mult > 1 && !strcmp(cfg_value("TOTK_VK_PRESENT"), "fifo"))))
                 plat_xchg32(&g_dirty, 1);
             return;
         }
     }
+    if (g_sc && want_fsr_fg != g_sc_is_fsr_fg)
+        plat_xchg32(&g_dirty, 1);
     int mult = 2;
-    if (!strcmp(mult_s, "6x")) {
-        if (c->gpu_is_rtx50) {
-            mult = 6;
-        } else {
+    if (!want_fsr_fg) {
+        if (!strcmp(mult_s, "6x")) {
+            if (c->gpu_is_rtx50) {
+                mult = 6;
+            } else {
+                mult = 4;
+                vk_upscaler_log("FG: 6x Multi-Frame Generation requires RTX 50-series GPU; clamping to 4x on '%s'",
+                                c->props.deviceName);
+            }
+        } else if (!strcmp(mult_s, "4x")) {
             mult = 4;
-            vk_upscaler_log("FG: 6x Multi-Frame Generation requires RTX 50-series GPU; clamping to 4x on '%s'",
-                            c->props.deviceName);
+        } else if (!strcmp(mult_s, "3x")) {
+            mult = 3;
         }
-    } else if (!strcmp(mult_s, "4x")) {
-        mult = 4;
-    } else if (!strcmp(mult_s, "3x")) {
-        mult = 3;
     }
     __atomic_store_n(&g_fg_mult, mult, __ATOMIC_RELAXED);
-    // Avoid FIFO capping total presents to 60 Hz (which would halve the game's render rate when FG is on).
-    if (g_sc && !strcmp(gfx_window_present_mode(), "fifo")) {
+    // Keep tear-free FIFO intact for AMD native FSR FG & Intel XeSS-FG; for optical-flow FG avoid FIFO capping total presents below 60*mult.
+    if (!want_fsr_fg && !g_sc_is_fsr_fg && !vk_xefg_wanted() && !g_xefg_mode &&
+        g_sc && !strcmp(gfx_window_present_mode(), "fifo")) {
         double hz = gfx_window_refresh_hz();
         if (hz <= 1.0 || hz < 60.0 * mult - 5.0) plat_xchg32(&g_dirty, 1);
     }
     char sig[160];
-    snprintf(sig, sizeof sig, "%s|%d", mode, mult);
+    snprintf(sig, sizeof sig, "%s|%d|%d|%d", mode, mult, want_fsr_fg, vk_xefg_active());
     if (strcmp(sig, g_fg_logged)) {
         snprintf(g_fg_logged, sizeof g_fg_logged, "%s", sig);
-        const char *mname = !strcmp(mode, "xefg") ? "Intel XeFG (GPU Optical Flow)"
-                          : !strcmp(mode, "fsr3_fg") || !strcmp(mode, "fsr4_fg") ? "AMD FSR 3 FG (GPU Optical Flow)"
+        const char *mname = want_fsr_fg ? "AMD FSR Frame Gen (Native Vulkan)"
+                          : (!strcmp(mode, "xefg") || !strcmp(mode, "xess_fg"))
+                                ? (vk_xefg_active() ? "Intel XeSS-FG (Vulkan->DX12 Bridge)"
+                                                    : "Intel XeFG (GPU Optical Flow fallback)")
+                          : (!strcmp(mode, "fsr3_fg") || !strcmp(mode, "fsr4_fg") || !strcmp(mode, "fsr_fg"))
+                                ? "AMD FSR 3 FG (GPU Optical Flow fallback)"
                           : !strcmp(mode, "dlss_fg") ? "NVIDIA DLSS FG (GPU Optical Flow)"
+                          : (!strcmp(mode, "optical_flow") || !strcmp(mode, "msm_fg"))
+                                ? "Compute Optical-Flow FG"
                           : "Compute Optical-Flow FG";
         vk_upscaler_log("FG: Frame Generation -> %s | Multiplier=%dx (%d interpolated frame(s) per render) | GPU='%s'",
                         mname, mult, mult - 1, c->props.deviceName);
@@ -565,8 +638,9 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     const char *e = cfg_value("TOTK_VK_PRESENT");
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    int native_fsr_fg = vk_fsr_fg_wanted() && vk_fsr_fg_available();
     int fg_mult = vk_fg_active_multiplier();
-    if (fg_mult > 1 && want == VK_PRESENT_MODE_FIFO_KHR) {
+    if (fg_mult > 1 && !native_fsr_fg && want == VK_PRESENT_MODE_FIFO_KHR) {
         double hz = gfx_window_refresh_hz();
         if (hz <= 1.0 || hz < 60.0 * fg_mult - 5.0) want = VK_PRESENT_MODE_MAILBOX_KHR;
     }
@@ -593,6 +667,26 @@ const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_go
 static void present_idx_locked(uint32_t idx, uint64_t flip_pid) {
     if (!g_sc) return;
     VkCtx *c = vk_ctx();
+    if (g_sc_is_fsr_fg) {
+        uint64_t pid = 0;
+        if (vk_xell_active()) {
+            pid = flip_pid > g_last_pid ? flip_pid : g_last_pid + 1;
+            g_last_pid = pid;
+            vk_xell_marker((uint32_t)pid, 4);
+        }
+        VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                               .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = &g_render_done[idx],
+                               .swapchainCount = 1,
+                               .pSwapchains = &g_sc,
+                               .pImageIndices = &idx};
+        VkResult r = vk_fsr_fg_queue_present(c->gfx_queue, &pi);
+        if (vk_xell_active() && pid) vk_xell_marker((uint32_t)pid, 5);
+        if (c) latency_note(c, pid ? pid : flip_pid);
+        vk_device_fault_report(r);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        return;
+    }
     uint64_t pid = 0;
     VkPresentIdKHR pid_info = {0};
     if (c && c->has_nv_reflex) {
@@ -601,7 +695,11 @@ static void present_idx_locked(uint32_t idx, uint64_t flip_pid) {
         pid_info.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
         pid_info.swapchainCount = 1;
         pid_info.pPresentIds = &pid;
-        vk_reflex_marker(4, pid);   // VK_LATENCY_MARKER_PRESENT_START_NV
+        vk_reflex_marker(4, pid);   // VK_LATENCY_MARKER_PRESENT_START_NV (+ XeLL if active)
+    } else if (vk_xell_active()) {
+        pid = flip_pid > g_last_pid ? flip_pid : g_last_pid + 1;
+        g_last_pid = pid;
+        vk_xell_marker((uint32_t)pid, 4);
     }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                            .pNext = (c && c->has_nv_reflex) ? &pid_info : NULL,
@@ -611,10 +709,28 @@ static void present_idx_locked(uint32_t idx, uint64_t flip_pid) {
     vk_queue_lock();
     VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
     vk_queue_unlock();
-    if (c && c->has_nv_reflex) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
+    if (c && c->has_nv_reflex) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV (+ XeLL if active)
+    else if (vk_xell_active() && pid) vk_xell_marker((uint32_t)pid, 5);
     if (c) latency_note(c, pid ? pid : flip_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+}
+
+static void present_flip_entry_locked(const PendingFlip *pf) {
+    if (!pf) return;
+    if (pf->xefg_mode) {
+        VkCtx *c = vk_ctx();
+        uint64_t pid = pf->pid > g_last_pid ? pf->pid : g_last_pid + 1;
+        g_last_pid = pid;
+        int vsync_fifo = !strcmp(cfg_value("TOTK_VK_PRESENT"), "fifo") ? 1 : 0;
+        if (!vk_xefg_present(c, pf->xefg_slot, pf->xefg_sig_val, (uint32_t)pid, pf->xefg_dt_ms, pf->xefg_reset,
+                             vsync_fifo)) {
+            plat_xchg32(&g_dirty, 1);
+        }
+        if (c) latency_note(c, pid);
+    } else {
+        present_idx_locked(pf->idx, pf->pid);
+    }
 }
 
 // Flushes every waiting deferred present in FIFO order (g_pl held). Called before swapchain rebuild or legacy flip.
@@ -625,7 +741,30 @@ static void flip_all_locked(void) {
     memcpy(list, g_pending_flips, (size_t)n * sizeof list[0]);
     g_pending_flip_n = 0;
     g_sc_gen++;
-    for (int i = 0; i < n; i++) present_idx_locked(list[i].idx, list[i].pid);
+    for (int i = 0; i < n; i++) present_flip_entry_locked(&list[i]);
+}
+
+static void destroy_vk_swapchain_locked(VkCtx *c) {
+    if (!c || !c->device) return;
+    if (!g_sc && !g_sc_n) return;
+    vk_queue_lock();
+    vkDeviceWaitIdle(c->device);
+    vk_queue_unlock();
+    for (uint32_t i = 0; i < g_sc_n; i++) {
+        vkDestroySemaphore(c->device, g_render_done[i], NULL);
+        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+        g_sc_view[i] = VK_NULL_HANDLE;
+    }
+    g_sc_n = 0;
+    if (g_sc) {
+        if (g_sc_is_fsr_fg) {
+            vk_fsr_fg_destroy_swapchain(c, g_sc);
+            g_sc_is_fsr_fg = 0;
+        } else {
+            vkDestroySwapchainKHR(c->device, g_sc, NULL);
+        }
+        g_sc = VK_NULL_HANDLE;
+    }
 }
 
 static void free_capture(void) {
@@ -637,14 +776,48 @@ static void free_capture(void) {
     g_cap_valid = 0;
 }
 
-// Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
+// Returns 1 with a usable swapchain (Vulkan or Intel XeSS-FG DXGI bridge), 0 when the window has no area (minimised).
+// Called with g_pl held.
 static int create_swapchain(void) {
     flip_all_locked();   // every acquired image goes out before its swapchain is replaced
     VkCtx *c = vk_ctx();
-    VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
     int cw = 0, ch = 0;
     wsys_client_size(&cw, &ch);
+
+    // Intel XeSS-FG Vulkan->DX12 bridge: DXGI owns HWND cleanly (destroy any VkSwapchainKHR first).
+    if (vk_xefg_wanted()) {
+        if (cw <= 0 || ch <= 0) return 0;
+        destroy_vk_swapchain_locked(c);
+        void *hwnd = wsys_native_hwnd();
+        const char *ms = cfg_value("TOTK_FG_MULT");
+        int want_mult = !strcmp(ms, "4x") || !strcmp(ms, "6x") ? 4 : !strcmp(ms, "3x") ? 3 : 2;
+        const char *pe = cfg_value("TOTK_VK_PRESENT");
+        int vsync_fifo = !strcmp(pe, "fifo") ? 1 : 0;
+        if (hwnd && vk_xefg_ensure(c, hwnd, (uint32_t)cw, (uint32_t)ch, want_mult, vsync_fifo)) {
+            g_xefg_mode = 1;
+            g_sc_fmt = vk_xefg_format();
+            g_sc_ext = (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
+            free_capture();
+            g_sc_gen++;
+            g_fg_hist_ready = 0;
+            vk_fg_reset_history();
+            __atomic_store_n(&g_present_got, vsync_fifo ? "fifo" : !strcmp(pe, "immediate") ? "immediate" : "mailbox",
+                             __ATOMIC_RELEASE);
+            g_fg_logged[0] = 0;
+            fg_apply_locked();
+            xell_apply_locked();
+            plat_xchg32(&g_dirty, 0);
+            return 1;
+        }
+        // Clean fallback: vk_xefg_ensure already logged and cleaned up DXGI; fall through to standard VkSwapchainKHR.
+        g_xefg_mode = 0;
+    } else if (g_xefg_mode) {
+        vk_xefg_destroy_swapchain(c);
+        g_xefg_mode = 0;
+    }
+
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
@@ -666,53 +839,91 @@ static int create_swapchain(void) {
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
-    vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
-    VkSwapchainKHR old = g_sc;
+    int want_fsr_fg = vk_fsr_fg_wanted() && vk_fsr_fg_available();
+    VkPresentModeKHR pmode = pick_present_mode(c->phys);
     VkSwapchainLatencyCreateInfoNV sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
         .latencyModeEnable = VK_TRUE
     };
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .pNext = c->has_nv_reflex ? &sci : NULL,
+        .pNext = (!want_fsr_fg && c->has_nv_reflex) ? &sci : NULL,
         .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
-        .oldSwapchain = old};
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
-    if (r != VK_SUCCESS) {
-        rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
-        g_sc = old;
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pmode, .clipped = VK_TRUE,
+        .oldSwapchain = VK_NULL_HANDLE};
+
+    if (g_sc_is_fsr_fg || want_fsr_fg) {
+        // Tear down old views and swapchain cleanly WITHOUT holding vk_queue_lock across AMD FFX calls.
+        destroy_vk_swapchain_locked(c);
+        if (want_fsr_fg && vk_fsr_fg_create_swapchain(c, &ci, &g_sc, &g_sc_n, g_sc_img, MAX_IMAGES)) {
+            g_sc_is_fsr_fg = 1;
+        } else {
+            ci.pNext = c->has_nv_reflex ? &sci : NULL;
+            vk_queue_lock();
+            VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+            vk_queue_unlock();
+            if (r != VK_SUCCESS) {
+                rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
+                return 0;
+            }
+            g_sc_n = MAX_IMAGES;
+            vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+            g_sc_is_fsr_fg = 0;
+        }
+        g_sc_fmt = sf.format;
+        g_sc_ext = ext;
+        VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (uint32_t i = 0; i < g_sc_n; i++) {
+            vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
+        }
+        free_capture();
+        g_sc_gen++;
+        g_fg_hist_ready = 0;
+        vk_fg_reset_history();
+    } else {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        VkSwapchainKHR old = g_sc;
+        ci.oldSwapchain = old;
+        VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+        if (r != VK_SUCCESS) {
+            rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
+            g_sc = old;
+            vk_queue_unlock();
+            return 0;
+        }
+        for (uint32_t i = 0; i < g_sc_n; i++) {
+            vkDestroySemaphore(c->device, g_render_done[i], NULL);
+            if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+            g_sc_view[i] = VK_NULL_HANDLE;
+        }
+        if (old) vkDestroySwapchainKHR(c->device, old, NULL);
+        g_sc_fmt = sf.format;
+        g_sc_ext = ext;
+        g_sc_n = MAX_IMAGES;
+        vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+        VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (uint32_t i = 0; i < g_sc_n; i++) {
+            vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
+        }
+        free_capture();
+        g_sc_gen++;
+        g_fg_hist_ready = 0;
+        vk_fg_reset_history();
         vk_queue_unlock();
-        return 0;
     }
-    for (uint32_t i = 0; i < g_sc_n; i++) {
-        vkDestroySemaphore(c->device, g_render_done[i], NULL);
-        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
-        g_sc_view[i] = VK_NULL_HANDLE;
-    }
-    if (old) vkDestroySwapchainKHR(c->device, old, NULL);
-    g_sc_fmt = sf.format;
-    g_sc_ext = ext;
-    g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
-    VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (uint32_t i = 0; i < g_sc_n; i++) {
-        vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
-        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
-    }
-    free_capture();
-    g_sc_gen++;
-    g_fg_hist_ready = 0;
-    vk_fg_reset_history();
-    vk_queue_unlock();
     // Reflex low-latency state belongs to the swapchain: re-apply on every newly created swapchain.
     g_reflex_mode = -1;
     g_antilag_mode = -1;
@@ -720,6 +931,7 @@ static int create_swapchain(void) {
     reflex_apply_locked();
     antilag_apply_locked();
     fg_apply_locked();
+    xell_apply_locked();
     plat_xchg32(&g_dirty, 0);
     return 1;
 }
@@ -914,31 +1126,47 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (!out || g_pending_flip_n >= MAX_IMAGES) flip_all_locked();
-    if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
-        if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
+    if ((!g_sc && !g_xefg_mode) || plat_cas32(&g_dirty, 0, 0)) {
+        if (!wsys_minimized() && !create_swapchain() && !g_sc && !g_xefg_mode) goto out;
     }
-    if (wsys_minimized() || !g_sc) goto out;
+    if (wsys_minimized() || (!g_sc && !g_xefg_mode)) goto out;
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
         rt_log("gfx: present fence wait timed out");
         goto out;
     }
-    uint64_t tv[2];
-    if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
-                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
-        perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
-    g_ts_on[slot] = 0;
+    present_ts_consume(c, slot);
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        plat_xchg32(&g_dirty, 1);
-        if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    uint32_t xf_slot = 0;
+    VkImage dst = VK_NULL_HANDLE;
+    VkImageView dst_view = VK_NULL_HANDLE;
+    VkSemaphore xf_wait_sem = VK_NULL_HANDLE, xf_sig_sem = VK_NULL_HANDLE;
+    uint64_t xf_wait_val = 0, xf_sig_val = 0;
+    int xf_was_rel = 0, xf_reset = 0;
+    if (g_xefg_mode) {
+        if (!vk_xefg_begin_frame(c, &xf_slot, &dst, &dst_view, &xf_wait_sem, &xf_wait_val, &xf_sig_sem, &xf_sig_val,
+                                 &xf_was_rel)) {
+            plat_xchg32(&g_dirty, 1);
+            goto out;
+        }
+    } else {
+        VkResult r = g_sc_is_fsr_fg
+                     ? vk_fsr_fg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx)
+                     : vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            plat_xchg32(&g_dirty, 1);
+            if (!create_swapchain() || g_xefg_mode) goto out;
+            r = g_sc_is_fsr_fg
+                ? vk_fsr_fg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx)
+                : vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        }
+        vk_device_fault_report(r);
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
+        if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        dst = g_sc_img[idx];
+        dst_view = g_sc_view[idx];
     }
-    vk_device_fault_report(r);
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
-    if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
@@ -960,7 +1188,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     uint64_t pres_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     amiibo_tick();
     cheats_frame(pres_frame);
-    int overlay = g_sc_view[idx] &&
+    int overlay = dst_view &&
                   menu_overlay_frame(pres_frame, &mt, &menu_shot);
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
     int thumb = g_th_n && ensure_thumbs();
@@ -978,9 +1206,24 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     uint64_t crumb = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     vk_crumb(cb, VK_CRUMB_PRESENT, crumb);
-    VkImage dst = g_sc_img[idx];
-    sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (g_xefg_mode && xf_was_rel) {
+        VkImageMemoryBarrier2 qb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+                                    .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+                                    .dstQueueFamilyIndex = c->gfx_family,
+                                    .image = dst, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo qd = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                               .pImageMemoryBarriers = &qb};
+        vkCmdPipelineBarrier2(cb, &qd);
+    } else {
+        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
     const int rect[4] = {cx, cy, cw, ch};
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
@@ -998,11 +1241,16 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkImage psrc = graded ? graded : src;
     VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
     const int *prect = graded ? grect : rect;
-    // AMD FSR 1.0 (EASU + RCAS) strictly for FSR modes; vendor upscalers (DLSS, XeSS) never run FSR/RCAS sharpening.
+    // Spatial present upscalers (FSR 1.0 EASU+RCAS, NVIDIA NIS, MAKO); temporal upscalers (DLSS, FSR 4/3.1, XeSS 2)
+    // already resolved the 3D scene in vk_dlaa.c and skip spatial post-sharpening.
     const char *cfg_upscaler = cfg_value("TOTK_UPSCALER");
     int upscaler_done = 0;
-    if (general && (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr") || !strcmp(cfg_upscaler, "fsr4"))) {
+    if (general && (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr"))) {
         upscaler_done = vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
+    } else if (general && !strcmp(cfg_upscaler, "nis")) {
+        upscaler_done = vk_upscale_record(VK_UPSCALE_NIS, cb, slot, psrc, pfmt, prect, dst, to);
+    } else if (general && !strcmp(cfg_upscaler, "mako")) {
+        upscaler_done = vk_upscale_record(VK_UPSCALE_MAKO, cb, slot, psrc, pfmt, prect, dst, to);
     }
     g_scaler = upscaler_done ? 2 : cw != to[2] || ch != to[3];
     if (!upscaler_done) {
@@ -1019,13 +1267,25 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
             sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     }
+    // Native pure-Vulkan Frame Warp (Reflex 2 — Experimental, off by default): late camera reprojection before ImGui.
+    if (vk_framewarp_active())
+        vk_framewarp_apply(cb, dst, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, crumb, slot);
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    // Capture clean game picture (before ImGui overlay) into GPU optical-flow FG history when Frame Generation is active.
+    // Capture clean game picture (before ImGui overlay) into XeSS-FG, AMD Native FSR FG PrepareV2, or GPU optical-flow FG history.
     int fg_ready = 0, fg_prev = -1, fg_cur = -1;
-    if (vk_fg_active_multiplier() > 1) {
+    if (g_xefg_mode) {
+        vk_xefg_record_mv(cb, c, dst, last, last_stage, last_write, xf_slot, g_sc_ext.width, g_sc_ext.height, &xf_reset);
+        __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
+    } else if (g_sc_is_fsr_fg) {
+        vk_fsr_fg_record_prepare(c, cb, dst, last, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, 0.0f, 0);
+        __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
+    } else if (vk_fg_active_multiplier() > 1) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1042,7 +1302,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sc_view[idx],
+        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_view,
                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_sc_ext}, .layerCount = 1,
@@ -1073,29 +1333,70 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_write = 0;
         record_thumb(cb, dst, slot);
     }
-    sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    if (g_xefg_mode) {
+        vk_xefg_record_release(cb, c, dst, last, last_stage, last_write, xf_slot);
+    } else if (g_sc_is_fsr_fg) {
+        // AMD FrameInterpolationSwapChainVK reads the replacement backbuffer in OF PrepareLuma and its
+        // present-composition pass with FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ (SHADER_READ_ONLY_OPTIMAL).
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    } else {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    }
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);
     if (timed) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 2 * slot + 1);
     vkEndCommandBuffer(cb);
 
-    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
-                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
-    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
-                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSemaphoreSubmitInfo wait = {0};
+    VkSemaphoreSubmitInfo sig = {0};
+    uint32_t wait_count = 0;
+    if (g_xefg_mode) {
+        if (xf_wait_val > 0 && xf_wait_sem) {
+            wait = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                           .semaphore = xf_wait_sem, .value = xf_wait_val,
+                                           .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT};
+            wait_count = 1;
+        }
+        sig = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                      .semaphore = xf_sig_sem, .value = xf_sig_val,
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    } else {
+        wait = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                       .semaphore = g_acquire[slot],
+                                       .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+        wait_count = 1;
+        sig = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                      .semaphore = g_render_done[idx],
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    }
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        .waitSemaphoreInfoCount = wait_count, .pWaitSemaphoreInfos = wait_count ? &wait : NULL,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
-    r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    VkResult sr = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
-    if (r == VK_SUCCESS) {
+    if (sr == VK_SUCCESS) {
         g_ts_on[slot] = (uint8_t)timed;
+        g_ts_is_fg[slot] = 0;
         uint64_t use_pid = explicit_pid ? explicit_pid : g_blit_pid;
-        if (!defer) {
-            present_idx_locked(idx, use_pid);
+        float dt_ms = 16.67f;
+        if (g_xefg_mode) {
+            uint64_t now_ns = plat_now_ns();
+            if (g_xefg_last_ns && now_ns > g_xefg_last_ns)
+                dt_ms = (float)((now_ns - g_xefg_last_ns) / 1e6);
+            g_xefg_last_ns = now_ns;
+        }
+        PendingFlip pf = {.idx = idx, .pid = use_pid, .xefg_mode = g_xefg_mode,
+                          .xefg_slot = xf_slot, .xefg_sig_val = xf_sig_val,
+                          .xefg_reset = xf_reset, .xefg_dt_ms = dt_ms};
+        if (!defer || g_sc_is_fsr_fg) {
+            present_flip_entry_locked(&pf);
         } else {
-            g_pending_flips[g_pending_flip_n++] = (PendingFlip){.idx = idx, .pid = use_pid};
+            g_pending_flips[g_pending_flip_n++] = pf;
             if (out) {
                 out->ok = 1;
                 out->sc_idx = idx;
@@ -1104,11 +1405,16 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                 out->fg_ready = fg_ready;
                 out->fg_prev = fg_prev;
                 out->fg_cur = fg_cur;
+                out->xefg_mode = g_xefg_mode;
+                out->xefg_slot = xf_slot;
+                out->xefg_sig_val = xf_sig_val;
+                out->xefg_reset = xf_reset;
+                out->xefg_dt_ms = dt_ms;
             }
         }
     } else {
-        vk_device_fault_report(r);
-        rt_log("gfx: present submit failed (%d)", (int)r);
+        vk_device_fault_report(sr);
+        rt_log("gfx: present submit failed (%d)", (int)sr);
     }
     g_frame++;
     if (cap) {
@@ -1145,16 +1451,20 @@ void vk_present_flip(void) {
 void vk_present_flip_ticket(const VkPresentTicket *t) {
     if (!t || !t->ok) return;
     plat_rmutex_lock(&g_pl);
-    if (g_sc && t->sc_gen == g_sc_gen) {
+    if ((g_sc || g_xefg_mode) && t->sc_gen == g_sc_gen) {
         int found = -1;
         for (int i = 0; i < g_pending_flip_n; i++) {
-            if (g_pending_flips[i].idx == t->sc_idx) { found = i; break; }
+            int match = t->xefg_mode
+                            ? (g_pending_flips[i].xefg_mode && g_pending_flips[i].xefg_slot == t->xefg_slot &&
+                               g_pending_flips[i].xefg_sig_val == t->xefg_sig_val)
+                            : (!g_pending_flips[i].xefg_mode && g_pending_flips[i].idx == t->sc_idx);
+            if (match) { found = i; break; }
         }
         if (found >= 0) {
-            uint64_t pid = g_pending_flips[found].pid;
+            PendingFlip pf = g_pending_flips[found];
             for (int i = found; i + 1 < g_pending_flip_n; i++) g_pending_flips[i] = g_pending_flips[i + 1];
             g_pending_flip_n--;
-            present_idx_locked(t->sc_idx, pid);
+            present_flip_entry_locked(&pf);
         }
     }
     plat_rmutex_unlock(&g_pl);
@@ -1164,7 +1474,7 @@ void vk_present_flip_ticket(const VkPresentTicket *t) {
 // while the real frame stays queued in g_pending_flips until vk_present_flip_ticket presents it.
 static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int check_gen, uint64_t sc_gen) {
     VkCtx *c = vk_ctx();
-    if (!c) return 0;
+    if (!c || g_sc_is_fsr_fg || g_xefg_mode) return 0;
     int ok = 0;
     if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready ||
         (check_gen && sc_gen != g_sc_gen) ||
@@ -1172,11 +1482,7 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) return 0;
-    uint64_t tv[2];
-    if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
-                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
-        perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
-    g_ts_on[slot] = 0;
+    present_ts_consume(c, slot);
 
     uint32_t idx = 0;
     VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 50000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
@@ -1195,6 +1501,12 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
+    if (!g_ts_state) g_ts_state = (g_ts_pool = vk_ts_pool(FRAMES, &g_ts_period)) ? 1 : -1;
+    int fg_timed = g_ts_state > 0;
+    if (fg_timed) {
+        vkCmdResetQueryPool(cb, g_ts_pool, 2 * slot, 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ts_pool, 2 * slot);
+    }
     VkImage dst = g_sc_img[idx];
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
@@ -1225,6 +1537,7 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     }
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    if (fg_timed) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 2 * slot + 1);
     vkEndCommandBuffer(cb);
 
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
@@ -1239,6 +1552,8 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
+        g_ts_on[slot] = (uint8_t)fg_timed;
+        g_ts_is_fg[slot] = (uint8_t)fg_timed;
         VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[idx],
                                .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
@@ -1289,9 +1604,13 @@ void gfx_window_release_vk(void) {
         vk_queue_unlock();
         g_pending_flip_n = 0;   // its blit is done (device idle); the swapchain goes away unpresented
         g_sc_gen++;
+        vk_xefg_destroy_swapchain(c);
+        g_xefg_mode = 0;
         menu_vk_release();
         vk_fg_release();
+        vk_framewarp_release();
         vk_fsr_release();
+        vk_upscale_release();
         vk_color_release();
         g_fg_hist_ready = 0;
         g_last_overlay = 0;
@@ -1306,8 +1625,22 @@ void gfx_window_release_vk(void) {
             if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
             g_sc_view[i] = VK_NULL_HANDLE;
         }
+        if (g_ts_pool) vkDestroyQueryPool(c->device, g_ts_pool, NULL);
+        g_ts_pool = VK_NULL_HANDLE;
+        g_ts_state = 0;
+        memset(g_ts_on, 0, sizeof g_ts_on);
+        memset(g_ts_is_fg, 0, sizeof g_ts_is_fg);
+        __atomic_store_n(&g_fg_gpu_ns, 0, __ATOMIC_RELAXED);
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+        if (g_sc) {
+            if (g_sc_is_fsr_fg) {
+                vk_fsr_fg_destroy_swapchain(c, g_sc);
+                g_sc_is_fsr_fg = 0;
+            } else {
+                vkDestroySwapchainKHR(c->device, g_sc, NULL);
+            }
+        }
+        vk_fsr_fg_release();
         if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
         if (g_reflex_sem) vkDestroySemaphore(c->device, g_reflex_sem, NULL);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_reflex_sem = VK_NULL_HANDLE; g_sc_n = 0;
