@@ -1,5 +1,29 @@
 # Changelog
 
+## SteelTemple WildWinds 0.2.1 — Reversed BotW v1.9.0 Native Resolution & Live 3D Scene Hooks, 4K Pool Unlock & Unified Temporal Upscaling
+
+Resolution architecture and upscaling clarity release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`), replacing fixed `2560x1440` docked output with **7 reversed Breath of the Wild Switch 2 v1.9.0 native resolution and live 3D scene-scale hooks**, unlocking true native **`4K (3840x2160)`** rendering with an automatic `DynamicTextureAllocator` pool expansion (`460 MiB → 716 MiB` above 1440p), and unifying all four temporal upscalers (**NVIDIA DLSS 4/4.5**, **AMD FSR 4.1.2 ML**, **AMD FSR 3.1.6**, and **Intel XeSS 2**) on a single automatic 6-preset `Quality preset` control.
+
+### Highlights
+
+- **Reversed BotW Switch 2 `v1.9.0` Native Resolution & Live 3D Scene-Scale Hooks (7 Linked Wraps):**
+  - Replaced legacy swapchain crop bumps with 7 native engine hooks (`f_7000b4bd40`, `f_7000f390cc`, `f_7000b8f2bc`, `f_7000d2cdb4`, `f_7000b53c34`, `f_7000f3d9fc`, `f_7000f3e1b8`) driving output canvas, window crop, per-frame dynamic resolution, and 3D render-target allocation directly from `NS2_RESOLUTION` (`Original 1440p`, `720p`, `1080p`, `1440p`, `2160p / 4K`).
+  - **4K `DynamicTextureAllocator` Pool Unlock (`f_7000b8f2bc`):** Automatically grows BotW's internal `pool0` (`460 MiB → 716 MiB` when output exceeds 1440p), enabling true native `3840x2160` 3D rendering in Hyrule with zero texture-allocator OOM crashes.
+  - Skipped the Tears of the Kingdom `HeapDef` RomFS patch path on BotW profiles (`runtime/romfs.c`) for cleaner, faster startup.
+- **Unified Automatic Temporal Upscaler Presets & 100% Native Spatial Rendering:**
+  - **Spatial / Off Modes Render at True 100% Output Resolution:** Selecting `Off`, `Bilinear`, `AMD FSR 1.0`, `NVIDIA NIS`, or `MAKO` now renders the 3D world at 100% of your selected output resolution (for example `3840x2160` at `4K` and `2560x1440` at `1440p`) instead of downscaling internally.
+  - **Unified 6-Preset Temporal Ratio Table (`NVIDIA DLSS 4/4.5`, `AMD FSR 4.1.2`, `AMD FSR 3.1.6`, `Intel XeSS 2`):** Every temporal upscaler now automatically drives BotW's live 3D scene resolution from the single **Quality preset** selector — **Native / DLAA (`100%`)**, **Ultra Quality (`77%`)**, **Quality (`67%`)**, **Balanced (`59%`)**, **Performance (`50%`)**, and **Ultra Performance (`33%`)** — and ignores any legacy `render_scale` entry left in older `botw.ini` files.
+  - **Cleaner F1 Menu & Launcher Settings:** Removed the redundant `3D render scale` row from the in-game `F1` menu and `WildWindsLauncher` so `Quality preset` is the single clear control for temporal internal scaling, paired with live `Internal → Output` readouts.
+- **Pure-Rust Zero-PowerShell Self-Updater:** `WildWindsLauncher` applies in-place updates directly in native Rust with automatic AV-lock retry and rollback (zero hidden PowerShell updater scripts).
+
+### Install & Update
+
+- **In-Place Update (Recommended):** Open **WildWindsLauncher** → **Check Updates** → **Update & Relink v0.2.1** (or extract `SteelTemple-WildWinds-0.2.1-Update.zip` over your install folder). Saves, `botw.ini`, DLC packs (`aoc-1..3`), and mods are preserved.
+- **New Install:** Run `SteelTemple-WildWinds-0.2.1-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-WildWinds-0.2.1-Portable-StandAlone.zip`.
+- **Linux / Steam Deck:** Download `SteelTemple-WildWinds-0.2.1-x86_64.AppImage`.
+
+---
+
 ## SteelTemple WildWinds 0.2.0 — Direct `.nup` RomFS, Native Linux / Steam Deck AppImage, All-Vendor Graphics Stack, 100% Shader Prewarm `.pack` & OLED Flicker Fix
 
 Major storage, cross-platform (**Windows 10/11 + Linux / Steam Deck `x86_64.AppImage`**), all-vendor graphics/frame-generation/low-latency parity, shader-pipeline, and smoothness release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`), adding **direct in-place `.nup` RomFS loading (`TOTKRFS2`)** (zero ~16 GB disk duplication), **native Linux / Steam Deck Pure-Rust AppImage support** (Steam Runtime 3 Sniper glibc 2.31, FFmpeg H.264 cutscenes, and bundled AMD FSR 4.1.2 / 3.1.6 bridge), the **complete all-vendor upscaling, frame-generation & low-latency stack** (**NVIDIA DLSS 4/4.5 + DLSS-G 2×–6× + Reflex**, **AMD FSR 4.1.2 ML & FSR 3.1.6 + AMD Native Vulkan FSR Frame Generation (4.0/3.1) + Anti-Lag 2**, **Intel XeSS 2 + Intel XeSS-FG (DX12 Interop) + Intel XeLL**, **Universal Compute Optical-Flow FG**, **AMD FSR 1.0**, **NVIDIA NIS**, **MAKO**, and **Experimental Pure-Vulkan Frame Warp** — off by default), **100.00% offline Switch 2 BotW shader prewarming** into a single **`shader-cache.pack` (`TKSPACK1`)** archive, long-session OOM render-target recovery, and permanent **OLED VRR brightness-flicker / DLSS 4.5 / red-inventory** fixes.

@@ -789,14 +789,14 @@ static const char *upscale_preset_note(void) {
     vk_dlaa_output_size(&ow, &oh);
     const char *cur_up = cfg_value("NS2_UPSCALER");
     const bool is_dlss = cur_up && !strcmp(cur_up, "dlss");
-    if (is_dlss && sw && sh && ow && oh) {
+    const bool is_temp = cur_up && (is_dlss || !strcmp(cur_up, "fsr4") || !strcmp(cur_up, "fsr3") || !strcmp(cur_up, "xess"));
+    if (is_temp && vk_dlaa_active() && sw && sh && ow && oh) {
         int pct = (int)((double)sw * 100.0 / (double)ow + 0.5);
-        snprintf(note, sizeof note, "Active: %ux%u -> %ux%u (%s%d%% · live)",
-                 sw, sh, ow, oh, sw >= ow ? "DLAA " : "", pct);
+        const char *aa_tag = (sw >= ow) ? (is_dlss ? "DLAA " : "Native AA ") : "";
+        snprintf(note, sizeof note, "Active: %ux%u -> %ux%u (%s%d%% · live)", sw, sh, ow, oh, aa_tag, pct);
     } else if (o[0] && o[1] && s[0] && s[1]) {
         int pct = (int)((double)s[0] * 100.0 / (double)o[0] + 0.5);
-        snprintf(note, sizeof note, "Live: %ux%u 3D -> %ux%u canvas (%d%%)",
-                 s[0], s[1], o[0], o[1], pct);
+        snprintf(note, sizeof note, "Live: %ux%u 3D -> %ux%u canvas (%d%%)", s[0], s[1], o[0], o[1], pct);
     } else {
         snprintf(note, sizeof note, "Live 3D render scale");
     }
@@ -967,18 +967,23 @@ static void tab_graphics(float scale) {
     const bool is_xess = !strcmp(cur_up, "xess");
     const bool is_nis_mako = !strcmp(cur_up, "nis") || !strcmp(cur_up, "mako");
     const bool is_temporal = is_dlss || is_fsr4 || is_fsr3 || is_xess;
-    if (is_dlss) {
-        // NVIDIA DLSS standard modes (live 3D scale into Output resolution — never overwrites Output resolution)
-        static const char *const dl_qp_vals[] = {"native", "quality", "balanced", "performance", "ultra_performance"};
-        static const char *const dl_qp_names[] = {
-            "DLAA (Native 100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra Performance (33%)"
+    if (is_temporal) {
+        // Unified 6-preset temporal quality scale (DLSS, FSR 4, FSR 3.1, XeSS 2 — hidden for spatial/off modes)
+        static const char *const qp_vals[] = {
+            "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"
         };
-        const char *cur_p = cfg_value("NS2_UPSCALER_PRESET");
-        int cur_i = 1; // Quality fallback if ultra_quality was set
-        for (int i = 0; i < 5; i++)
-            if (!strcmp(dl_qp_vals[i], cur_p)) { cur_i = i; break; }
-        opt_choice_list("NS2_UPSCALER_PRESET", UI_MENU_UPSCALE_PRESET, dl_qp_vals, dl_qp_names, 5,
-                        UI_MENU_UPSCALE_PRESET_DESC, cur_i, upscale_preset_note());
+        const char *qp_names[] = {
+            is_dlss ? "DLAA (Native 100%)" : "Native AA (100%)",
+            "Ultra Quality (77%)",
+            "Quality (67%)",
+            "Balanced (59%)",
+            "Performance (50%)",
+            "Ultra Performance (33%)"
+        };
+        opt_choice_list("NS2_UPSCALER_PRESET", UI_MENU_UPSCALE_PRESET, qp_vals, qp_names, 6,
+                        UI_MENU_UPSCALE_PRESET_DESC, -1, upscale_preset_note());
+    }
+    if (is_dlss) {
         static const char *const dl_vals[] = {"auto", "transformer_gen1", "transformer_gen2", "preset_l", "cnn"};
         static const char *const dl_names[] = {
             "Auto (Recommended)",
@@ -1005,50 +1010,13 @@ static void tab_graphics(float scale) {
                                 UI_MENU_DLSS_NR_PASSES_DESC);
             }
         }
-    } else if (is_fsr4 || is_fsr3 || is_fsr) {
-        // AMD FSR 4.1.2 / 3.1.6 / 1.0 quality modes + RCAS Sharpness
-        static const char *const fsr_qp_vals[] = {
-            "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"
-        };
-        static const char *const fsr_qp_names[] = {
-            "Native AA (100%)", "Ultra Quality (77%)", "Quality (67%)",
-            "Balanced (58%)", "Performance (50%)", "Ultra Performance (33%)"
-        };
-        opt_choice_list("NS2_UPSCALER_PRESET", UI_MENU_UPSCALE_PRESET, fsr_qp_vals, fsr_qp_names, 6,
-                        UI_MENU_UPSCALE_PRESET_DESC, -1, upscale_preset_note());
+    } else if (is_fsr4 || is_fsr3 || is_fsr || is_nis_mako) {
         if (is_fsr4) {
             static const char *const fm_vals[] = {"auto", "lite"};
             static const char *const fm_names[] = {"Auto (GPU-Matched)", "INT8 Lite (Low Overhead)"};
             opt_choice_list("NS2_FSR4_MODEL", UI_MENU_FSR4_MODEL, fm_vals, fm_names, 2, UI_MENU_FSR4_MODEL_DESC);
         }
         opt_slider("NS2_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
-    } else if (is_nis_mako) {
-        static const char *const sp_vals[] = {
-            "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"
-        };
-        static const char *const sp_names[] = {
-            "Native (100%)", "Ultra Quality (77%)", "Quality (67%)",
-            "Balanced (58%)", "Performance (50%)", "Ultra Performance (33%)"
-        };
-        opt_choice_list("NS2_UPSCALER_PRESET", UI_MENU_UPSCALE_PRESET, sp_vals, sp_names, 6,
-                        UI_MENU_UPSCALE_PRESET_DESC, -1, upscale_preset_note());
-        opt_slider("NS2_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
-    } else if (is_xess) {
-        // Intel XeSS 2.0 single unified quality preset row (no FSR sharpness)
-        static const char *const xq_vals[] = {"aa", "ultra_quality_plus", "ultra_quality", "quality", "balanced",
-                                              "performance", "ultra_performance"};
-        static const char *const xq_names[] = {"Native AA (100%)", "Ultra Quality+ (77%)", "Ultra Quality (67%)",
-                                               "Quality (59%)", "Balanced (50%)", "Performance (43%)", "Ultra Performance (33%)"};
-        if (opt_choice_list("NS2_XESS_QUALITY", UI_MENU_UPSCALE_PRESET, xq_vals, xq_names, 7,
-                            UI_MENU_XESS_QUALITY_DESC, -1, upscale_preset_note())) {
-            const char *xq = cfg_value("NS2_XESS_QUALITY");
-            const char *mapped = !strcmp(xq, "aa") ? "native"
-                               : !strcmp(xq, "balanced") ? "balanced"
-                               : (!strcmp(xq, "performance") || !strcmp(xq, "ultra_performance")) ? "performance"
-                               : "quality";
-            cfg_set("NS2_UPSCALER_PRESET", mapped);
-            opt_save_soon();
-        }
     }
     {
         static const char *const yn_vals[] = {"0", "1"};

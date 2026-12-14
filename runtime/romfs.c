@@ -855,7 +855,7 @@ static void added_init(void) {
 #define HEAPDEF_NS2 "System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs"
 #define HEAPDEF_NX  "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
 static void heapdef_overlay(void) {
-    if (!res_heap_extra_kib()) return;
+    if (!res_heap_extra_kib() || game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS)) return;
     const char *heapdef_path = HEAPDEF_NS2;
     const char *heapdef_name = "Product.Nin_Ounce_NVN2.HeapDef.byml.zs";
     uint64_t i = lower(heapdef_path);

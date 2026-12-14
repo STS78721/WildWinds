@@ -252,15 +252,21 @@ void res_init(void) {
         int is_mtf = (gp->short_name && !strcmp(gp->short_name, "mtf"));
         int lines = mtf_latch_boot_lines();
         if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
-            if (res_heap_extra_kib() > 0) fs_init();
+            int is_botw = game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS);
+            if (!is_botw && res_heap_extra_kib() > 0) fs_init();
             uint32_t ow = 0, oh = 0;
             res_totkns2_output_size(&ow, &oh);
             float sc = res_totkns2_live_scene_scale();
             uint32_t sw = (uint32_t)lroundf((float)ow * sc) & ~1u;
             uint32_t sh = (uint32_t)lroundf((float)oh * sc) & ~1u;
-            rt_log("resolution: Switch 2 TotK canvas %ux%u, initial 3D scene %ux%u (%.0f%%; heap +%llu KiB, HeapDef=%s)",
-                   ow, oh, sw, sh, (double)sc * 100.0, (unsigned long long)res_heap_extra_kib(),
-                   R.heapdef_ok ? "grown" : "stock");
+            if (is_botw) {
+                rt_log("resolution: Switch 2 BotW canvas %ux%u, initial 3D scene %ux%u (%.0f%%; heap +%llu KiB, DynamicTextureAllocator hook)",
+                       ow, oh, sw, sh, (double)sc * 100.0, (unsigned long long)res_heap_extra_kib());
+            } else {
+                rt_log("resolution: Switch 2 TotK canvas %ux%u, initial 3D scene %ux%u (%.0f%%; heap +%llu KiB, HeapDef=%s)",
+                       ow, oh, sw, sh, (double)sc * 100.0, (unsigned long long)res_heap_extra_kib(),
+                       R.heapdef_ok ? "grown" : "stock");
+            }
             return;
         }
         rt_log("resolution: Universal NS2 live hooks active for %s (Docked %ux%u, Handheld %ux%u)",
@@ -386,15 +392,15 @@ void res_display_size(unsigned out[2]) {
         }
         return;
     }
+    if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+        uint32_t tw = 0, th = 0;
+        res_totkns2_output_size(&tw, &th);
+        out[0] = tw;
+        out[1] = th;
+        return;
+    }
     uint32_t tw = 0, th = 0;
     res_mtf_size(&tw, &th);
-    if (!tw && !th && game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
-        int pl = res_upscaler_preset_lines();
-        if (pl > 0) {
-            th = (uint32_t)pl & ~1u;
-            tw = ((uint32_t)pl * 16u / 9u) & ~1u;
-        }
-    }
     if (tw && th) {
         out[0] = tw;
         out[1] = th;
@@ -517,12 +523,16 @@ static int mtf_latch_boot_lines(void) {
     return lines;
 }
 
+static int is_temporal_upscaler(const char *up) {
+    return up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
+}
+
 int res_preset_scale_pct(const char *preset) {
     if (!preset || !*preset) return 67;
     if (!strcmp(preset, "native")) return 100;
     if (!strcmp(preset, "ultra_quality")) return 77;
     if (!strcmp(preset, "quality")) return 67;
-    if (!strcmp(preset, "balanced")) return 58;
+    if (!strcmp(preset, "balanced")) return 59;
     if (!strcmp(preset, "performance")) return 50;
     if (!strcmp(preset, "ultra_performance")) return 33;
     return 67;
@@ -537,21 +547,20 @@ int res_preset_to_lines(const char *preset) {
 
 int res_upscaler_preset_lines(void) {
     const char *up = cfg_value("NS2_UPSCALER");
-    if (up && (!strcmp(up, "off") || !strcmp(up, "bilinear"))) return 2160;
+    if (!is_temporal_upscaler(up)) return 2160;
     return res_preset_to_lines(cfg_value("NS2_UPSCALER_PRESET"));
 }
 
-// ---- Switch 2 TotK Native Output Canvas (1080p/1440p/4K) + Live 3D Scene Resolution Scale Hooks
-// Switch 2 TotK (1.4.3) allocates a 3840x2160 swapchain in f_7000c0b0e0 and natively recognizes 3840x2160
-// (enum 6) in DisplayConfiguration::setOutputResolution (f_70006104c0), while f_700094e210 initializes the
-// docked resolution table to 2560x1440 and f_70006b8580 returns the live per-frame 3D scene scale float.
-// Wrapping these three functions enables true 3840x2160 HUD/post-process canvas + real live DLSS/FSR/XeSS
-// Super Resolution upscaling (e.g. 1920x1080 -> 3840x2160 Performance Preset M) with zero dynamic-res drops.
+// ---- Switch 2 Zelda Native Output Canvas (720p/900p/1080p/1440p/4K) + Live 3D Scene Scale Hooks
+// Applies to both Switch 2 TotK (1.4.3) and Switch 2 BotW (1.9.0 / WildWinds).
+// Both games allocate a 3840x2160 NVN swapchain and compose docked frames at 2560x1440 by default.
+// BotW 1.9.0 sizes its DynamicTextureAllocator directly in code (f_7000b8f2bc, 460 MiB) rather than via a RomFS
+// HeapDef.byml.zs, so 4K is unlocked directly on BotW without waiting for R.heapdef_ok.
 void res_totkns2_output_size(uint32_t *w, uint32_t *h) {
     int lines = res_mtf_lines();
     uint32_t ow = 2560, oh = 1440;
     if (lines >= 2160) {
-        if (R.heapdef_ok || !res_heap_extra_kib()) {
+        if (game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) || R.heapdef_ok || !res_heap_extra_kib()) {
             ow = 3840; oh = 2160;
         } else {
             ow = 2560; oh = 1440;
@@ -570,29 +579,22 @@ void res_totkns2_output_size(uint32_t *w, uint32_t *h) {
 }
 
 float res_totkns2_live_scene_scale(void) {
-    const char *up = cfg_value("NS2_UPSCALER");
     float sc = 1.0f;
-    if (!up || !strcmp(up, "off") || !strcmp(up, "bilinear")) {
-        sc = 1.0f;
-    } else if (!strcmp(up, "xess")) {
-        const char *xq = cfg_value("NS2_XESS_QUALITY");
-        if (!xq || !strcmp(xq, "ultra_quality")) sc = 2.0f / 3.0f;
-        else if (!strcmp(xq, "aa")) sc = 1.0f;
-        else if (!strcmp(xq, "ultra_quality_plus")) sc = 0.77f;
-        else if (!strcmp(xq, "quality")) sc = 0.59f;
-        else if (!strcmp(xq, "balanced")) sc = 0.50f;
-        else if (!strcmp(xq, "performance")) sc = 0.43f;
-        else if (!strcmp(xq, "ultra_performance")) sc = 1.0f / 3.0f;
-        else sc = 2.0f / 3.0f;
-    } else {
+    const char *up = cfg_value("NS2_UPSCALER");
+    if (is_temporal_upscaler(up)) {
+        // Temporal upscalers (DLSS, FSR 4, FSR 3.1, XeSS 2) drive internal 3D render scale automatically from
+        // NS2_UPSCALER_PRESET (Quality preset) so there is never a duplicate/conflicting 3D render scale override.
         const char *p = cfg_value("NS2_UPSCALER_PRESET");
-        if (!p || !strcmp(p, "quality")) sc = 2.0f / 3.0f;
+        if (!p || !*p || !strcmp(p, "quality")) sc = 2.0f / 3.0f;
         else if (!strcmp(p, "native")) sc = 1.0f;
-        else if (!strcmp(p, "ultra_quality")) sc = 0.77f;
-        else if (!strcmp(p, "balanced")) sc = 0.58f;
-        else if (!strcmp(p, "performance")) sc = 0.50f;
+        else if (!strcmp(p, "ultra_quality")) sc = 1.0f / 1.3f;
+        else if (!strcmp(p, "balanced")) sc = 10.0f / 17.0f;
+        else if (!strcmp(p, "performance")) sc = 0.5f;
         else if (!strcmp(p, "ultra_performance")) sc = 1.0f / 3.0f;
         else sc = 2.0f / 3.0f;
+    } else {
+        // Spatial / off modes (fsr, nis, mako, bilinear, off) always render 3D at 100% of NS2_RESOLUTION.
+        sc = 1.0f;
     }
     uint32_t ow = 2560, oh = 1440;
     res_totkns2_output_size(&ow, &oh);
@@ -717,6 +719,235 @@ void __wrap_f_70006b8580(Cpu *c) {
                (double)sc * 100.0, sw, sh, ow, oh);
     }
     c->x[0] = ((uint64_t)flag << 32) | (uint64_t)bits;
+}
+
+// ---- Switch 2 BotW (1.9.0 / WildWinds) Native Output Canvas (720p..4K) + Live 3D Scene Scale Hooks
+// Switch 2 BotW v1.9.0 allocates a 3840x2160 NVN swapchain (0x7001f314e0 -> GameFrameworkNvn::CreateArg +0x04/+0x08)
+// and composes docked output at 2560x1440 (0x7001f314f0 -> CreateArg +0x1c/+0x20, uking::getDockedResolution f_7000f390cc,
+// gsys::SystemTask::setScreenSize f_7000d2cdb4, GameFrameworkNvn::setWindowCrop f_7000b53c34, and
+// uking::RenderMgr::applyOutputResolutionMode f_7000f3d9fc). Per-frame 3D dynamic resolution runs in
+// uking::RenderMgr::updateDynamicResolutionAndScene (f_7000f3e1b8), which drives view[i]+0x28a0/0x28a4 ->
+// f_7000d2239c -> f_7000d22b6c -> agl::utl::DynamicTextureAllocator::alloc (f_7000b8f80c) so 3D targets allocate at
+// real scaled sw x sh and scale cleanly into ow x oh through DLSS / FSR 4 / FSR 3.1 / XeSS 2.
+extern void __real_f_7000b4bd40(Cpu *c) __attribute__((weak));
+extern void __real_f_7000f390cc(Cpu *c) __attribute__((weak));
+extern void __real_f_7000b8f2bc(Cpu *c) __attribute__((weak));
+extern void __real_f_7000d2cdb4(Cpu *c) __attribute__((weak));
+extern void __real_f_7000b53c34(Cpu *c) __attribute__((weak));
+extern void __real_f_7000f3d9fc(Cpu *c) __attribute__((weak));
+extern void __real_f_7000f3e1b8(Cpu *c) __attribute__((weak));
+
+static int botwns2_is_handheld(void) {
+    const char *op = cfg_value("NS2_OPERATION_MODE");
+    return op && !strcmp(op, "handheld");
+}
+
+void __wrap_f_7000b4bd40(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) && !botwns2_is_handheld()) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        uint32_t orig_w = 0, orig_h = 0;
+        if (c->x[1] && plat_mem_readable(c->x[1] + 0x1cull, 8)) {
+            orig_w = LD32(c->x[1] + 0x1cull);
+            orig_h = LD32(c->x[1] + 0x20ull);
+            ST32(c->x[1] + 0x1cull, ow);
+            ST32(c->x[1] + 0x20ull, oh);
+        }
+        if (plat_mem_readable(0x7001f314f0ull, 8)) {
+            ST32(0x7001f314f0ull, ow);
+            ST32(0x7001f314f4ull, oh);
+        }
+        rt_log("resolution: Switch 2 BotW GameFrameworkNvn canvas patched -> %ux%u (was %ux%u)",
+               ow, oh, orig_w, orig_h);
+    }
+    if (__real_f_7000b4bd40) __real_f_7000b4bd40(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000b4bd40ull);
+        if (orig) orig(c);
+    }
+}
+
+void __wrap_f_7000f390cc(Cpu *c) {
+    if (__real_f_7000f390cc) __real_f_7000f390cc(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000f390ccull);
+        if (orig) orig(c);
+    }
+    if (!game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) || botwns2_is_handheld()) return;
+    if (c->x[0] && plat_mem_readable(c->x[0], 8)) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        ST32(c->x[0], ow);
+        ST32(c->x[0] + 4ull, oh);
+    }
+}
+
+void __wrap_f_7000b8f2bc(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS)) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        if ((uint64_t)ow * (uint64_t)oh > 2560ull * 1440ull && c->x[2] == 0x1cc00000ull) {
+            uint64_t orig_sz = c->x[2];
+            uint64_t new_sz = orig_sz + (256ull << 20);   // 460 MiB -> 716 MiB for full native 4K G-buffer + HDR targets
+            c->x[2] = new_sz;
+            rt_log("resolution: Switch 2 BotW DynamicTextureAllocator pool0 grown %llu -> %llu MiB (for %ux%u)",
+                   (unsigned long long)(orig_sz >> 20), (unsigned long long)(new_sz >> 20), ow, oh);
+        }
+    }
+    if (__real_f_7000b8f2bc) __real_f_7000b8f2bc(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000b8f2bcull);
+        if (orig) orig(c);
+    }
+}
+
+void __wrap_f_7000d2cdb4(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) && !botwns2_is_handheld() &&
+        (uint32_t)c->x[1] == 0u && c->x[2] && plat_mem_readable(c->x[2], 8)) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        ST32(c->x[2], ow);
+        ST32(c->x[2] + 4ull, oh);
+    }
+    if (__real_f_7000d2cdb4) __real_f_7000d2cdb4(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000d2cdb4ull);
+        if (orig) orig(c);
+    }
+}
+
+void __wrap_f_7000b53c34(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) && !botwns2_is_handheld() &&
+        (uint32_t)c->x[1] == 0u && (uint32_t)c->x[2] == 0u &&
+        (uint32_t)c->x[3] >= 640u && (uint32_t)c->x[4] >= 360u) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        c->x[3] = ow;
+        c->x[4] = oh;
+    }
+    if (__real_f_7000b53c34) __real_f_7000b53c34(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000b53c34ull);
+        if (orig) orig(c);
+    }
+}
+
+void __wrap_f_7000f3d9fc(Cpu *c) {
+    uint64_t self = c->x[0];
+    if (__real_f_7000f3d9fc) __real_f_7000f3d9fc(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000f3d9fcull);
+        if (orig) orig(c);
+    }
+    if (!game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) || botwns2_is_handheld() || !self) return;
+    if (!plat_mem_readable(self + 0x1210ull, 8)) return;
+    uint32_t ow = 2560, oh = 1440;
+    res_totkns2_output_size(&ow, &oh);
+    float fw = (float)ow;
+    uint32_t bw = 0;
+    memcpy(&bw, &fw, 4);
+    ST32(self + 0x1210ull, bw);
+    ST32(self + 0x1214ull, bw);
+    if (plat_mem_readable(self + 0x158ull, 8)) {
+        uint64_t p0 = LD64(self + 0x158ull);
+        if (p0 && plat_mem_readable(p0, 8)) {
+            uint64_t p1 = LD64(p0);
+            if (p1 && plat_mem_readable(p1 + 0x51f8ull, 8)) {
+                uint64_t p2 = LD64(p1 + 0x51f8ull);
+                if (p2 && plat_mem_readable(p2 + 0x970ull, 4)) {
+                    float inv_w = 1920.0f / fw;
+                    uint32_t ib = 0;
+                    memcpy(&ib, &inv_w, 4);
+                    ST32(p2 + 0x970ull, ib);
+                }
+            }
+        }
+    }
+    static uint32_t logged_ow, logged_oh;
+    if (logged_ow != ow || logged_oh != oh) {
+        logged_ow = ow;
+        logged_oh = oh;
+        rt_log("resolution: Switch 2 BotW RenderMgr output canvas locked -> %ux%u", ow, oh);
+    }
+}
+
+void __wrap_f_7000f3e1b8(Cpu *c) {
+    uint64_t self = c->x[0];
+    uint32_t stage = (uint32_t)c->x[1];
+    int active = game_profile_has(GAME_QUIRK_BOTW_NS2_ROMFS) && !botwns2_is_handheld() &&
+                 stage == 0u && self && plat_mem_readable(self + 0x280ull, 8) &&
+                 plat_mem_readable(self + 0x1210ull, 0x20);
+    uint32_t ow = 2560, oh = 1440, sw = 2560, sh = 1440;
+    float sc = 1.0f;
+    if (active) {
+        res_totkns2_output_size(&ow, &oh);
+        sc = res_totkns2_live_scene_scale();
+        sw = (sc >= 0.9999f) ? ow : (((uint32_t)lroundf((float)ow * sc)) & ~1u);
+        sh = (sc >= 0.9999f) ? oh : (((uint32_t)lroundf((float)oh * sc)) & ~1u);
+        if (sw < 640u) sw = 640u;
+        if (sh < 360u) sh = 360u;
+        if (sw > ow) sw = ow;
+        if (sh > oh) sh = oh;
+
+        // Disable BotW's built-in GPU-time DRS oscillator (bit 21) and forced 0.5/0.75 flags (0x1800)
+        uint32_t f284 = LD32(self + 0x284ull);
+        f284 &= ~((1u << 21) | 0x1800u);
+        ST32(self + 0x284ull, f284);
+
+        float fw = (float)ow;
+        uint32_t bw = 0, bs = 0;
+        memcpy(&bw, &fw, 4);
+        memcpy(&bs, &sc, 4);
+        ST32(self + 0x1210ull, bw);
+        ST32(self + 0x1214ull, bw);
+        ST32(self + 0x1218ull, bs);
+        ST32(self + 0x1224ull, bs);
+
+        static uint32_t last_sw, last_sh, last_ow, last_oh;
+        if (sw != last_sw || sh != last_sh || ow != last_ow || oh != last_oh) {
+            last_sw = sw; last_sh = sh; last_ow = ow; last_oh = oh;
+            uint32_t f280 = LD32(self + 0x280ull);
+            ST32(self + 0x280ull, f280 | 0x10u);
+            rt_log("resolution: Switch 2 BotW live 3D scene scale -> %.1f%% (%ux%u -> %ux%u, dynamic-res locked)",
+                   (double)sc * 100.0, sw, sh, ow, oh);
+        }
+    }
+    if (__real_f_7000f3e1b8) __real_f_7000f3e1b8(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7000f3e1b8ull);
+        if (orig) orig(c);
+    }
+    // Pin every view's +0x28a0/+0x28a4 scale pair so f_7000d2239c / f_7000d22b6c allocate exact even sw x sh targets
+    if (active && plat_mem_readable(self + 0x158ull, 8)) {
+        uint64_t p0 = LD64(self + 0x158ull);
+        if (p0 && plat_mem_readable(p0, 8)) {
+            uint64_t scene_mgr = LD64(p0);
+            if (scene_mgr && plat_mem_readable(scene_mgr + 0x108ull, 4) &&
+                plat_mem_readable(scene_mgr + 0x3900ull, 8)) {
+                int32_t nviews = (int32_t)LD32(scene_mgr + 0x108ull);
+                uint64_t vlist = LD64(scene_mgr + 0x3900ull);
+                if (nviews > 0 && nviews <= 16 && vlist && plat_mem_readable(vlist + 0x8ull, 16)) {
+                    uint32_t cap = LD32(vlist + 0x8ull);
+                    uint64_t base = LD64(vlist + 0x10ull);
+                    float sx = (sw >= ow) ? 1.0f : ((float)sw + 0.25f) / (float)ow;
+                    float sy = (sh >= oh) ? 1.0f : ((float)sh + 0.25f) / (float)oh;
+                    if (sx > 1.0f) sx = 1.0f;
+                    if (sy > 1.0f) sy = 1.0f;
+                    uint32_t bsx = 0, bsy = 0;
+                    memcpy(&bsx, &sx, 4);
+                    memcpy(&bsy, &sy, 4);
+                    for (int32_t i = 0; i < nviews; i++) {
+                        uint32_t idx = ((uint32_t)i < cap) ? (uint32_t)i : 0u;
+                        uint64_t view = base + (uint64_t)idx * 0x2de0ull;
+                        if (base && plat_mem_readable(view + 0x28a0ull, 8)) {
+                            ST32(view + 0x28a0ull, bsx);
+                            ST32(view + 0x28a4ull, bsy);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 int res_mtf_lines(void) {

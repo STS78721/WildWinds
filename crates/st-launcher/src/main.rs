@@ -276,6 +276,8 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    updater::cleanup_old_update_artifacts(&root_dir);
+
     let mut search_roots = vec![root_dir.clone(), bundle_dir.clone()];
     if let Some(mp) = title_path.parent() {
         search_roots.push(mp.to_path_buf());

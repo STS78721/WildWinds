@@ -802,7 +802,9 @@ impl LauncherApp {
                         ("1080", "1080p (Full HD)"),
                         ("1440", "1440p (QHD)"),
                         ("2160", "2160p (Native 4K)"),
-                    ],
+                        ("3456", "3456p (Native 6K)"),
+                        ("4320", "4320p (Native 8K)"),
+                    ][..if self.manifest.features.hires { 8 } else { 6 }],
                 );
                 ui.add_space(8.0);
                 ui.separator();
@@ -1103,7 +1105,9 @@ impl LauncherApp {
                             ("1080", "1080p"),
                             ("1440", "1440p"),
                             ("2160", "2160p (4K)"),
-                        ],
+                            ("3456", "3456p (6K)"),
+                            ("4320", "4320p (8K)"),
+                        ][..if self.manifest.features.hires { 8 } else { 6 }],
                     );
                     self.draw_combo_setting(
                         ui,
@@ -1118,7 +1122,12 @@ impl LauncherApp {
                             ("2560x1080", "2560x1080 (21:9 UW)"),
                             ("2560x1440", "2560x1440 (1440p)"),
                             ("3440x1440", "3440x1440 (21:9 UW)"),
+                            ("3840x1080", "3840x1080 (32:9 SUW)"),
+                            ("5120x1440", "5120x1440 (32:9 SUW)"),
                             ("3840x2160", "3840x2160 (4K)"),
+                            ("7680x2160", "7680x2160 (32:9 SUW)"),
+                            ("6144x3456", "6144x3456 (6K)"),
+                            ("7680x4320", "7680x4320 (8K)"),
                         ],
                     );
                     self.draw_combo_setting(
@@ -1129,12 +1138,26 @@ impl LauncherApp {
                         &[
                             ("fit", "Fit 16:9 (Default)"),
                             ("auto", "Auto (Match Display)"),
+                            ("window", "Window (Hor+/Vert+)"),
                             ("16:9", "16:9 Widescreen"),
                             ("21:9", "21:9 Ultrawide"),
+                            ("32:9", "32:9 Super Ultrawide"),
                             ("16:10", "16:10 (Steam Deck)"),
                             ("stretch", "Stretch"),
                         ],
                     );
+                    if self.manifest.features.hud_position {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hud_pos",
+                            "HUD Position",
+                            "hud_position",
+                            &[
+                                ("16:9", "Centred 16:9 Area (Default)"),
+                                ("edges", "Screen Edges & Corners"),
+                            ],
+                        );
+                    }
                     self.draw_combo_setting(
                         ui,
                         "set_fs",
@@ -1142,6 +1165,70 @@ impl LauncherApp {
                         "fullscreen",
                         &[("0", "Windowed"), ("2", "Borderless"), ("1", "Fullscreen")],
                     );
+                    if self.manifest.features.hdr {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hdr",
+                            "HDR Output",
+                            "hdr",
+                            &[("off", "Off"), ("on", "On (HDR10)")],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hdr_peak",
+                            "HDR Peak Brightness",
+                            "hdr_peak",
+                            &[
+                                ("400", "400 nits"),
+                                ("600", "600 nits"),
+                                ("800", "800 nits"),
+                                ("1000", "1000 nits"),
+                                ("1500", "1500 nits"),
+                                ("2000", "2000 nits"),
+                                ("4000", "4000 nits"),
+                            ],
+                        );
+                    }
+                    if self.manifest.features.stereo {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo",
+                            "Stereoscopic 3D",
+                            "stereo",
+                            &[
+                                ("off", "Off"),
+                                ("sbs", "Side by Side"),
+                                ("ou", "Over/Under"),
+                                ("leia", "LeiaSR Display (Glasses-Free)"),
+                            ],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo_depth",
+                            "3D Depth",
+                            "stereo_depth",
+                            &[
+                                ("20", "20 (Subtle)"),
+                                ("40", "40 (Default)"),
+                                ("60", "60"),
+                                ("80", "80"),
+                                ("100", "100 (Strong)"),
+                            ],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo_convergence",
+                            "3D Convergence",
+                            "stereo_convergence",
+                            &[
+                                ("50", "50% (Behind the Screen)"),
+                                ("75", "75%"),
+                                ("100", "100% (Default)"),
+                                ("150", "150%"),
+                                ("200", "200% (Out of the Screen)"),
+                            ],
+                        );
+                    }
                     if self.manifest.features.dlss {
                         let up_opts: &[(&str, &str)] = if self.manifest.features.fsr4 {
                             #[cfg(windows)]
@@ -1220,8 +1307,9 @@ impl LauncherApp {
                             "upscaler_preset",
                             &[
                                 ("native", "Native / DLAA (100%)"),
+                                ("ultra_quality", "Ultra Quality (77%)"),
                                 ("quality", "Quality (67%)"),
-                                ("balanced", "Balanced (58%)"),
+                                ("balanced", "Balanced (59%)"),
                                 ("performance", "Performance (50%)"),
                                 ("ultra_performance", "Ultra Performance (33%)"),
                             ],
@@ -1253,6 +1341,18 @@ impl LauncherApp {
                                 ("transformer2", "Transformer 2 (DLSS 4.5 M/L)"),
                                 ("transformer", "Transformer (DLSS 4 K)"),
                                 ("cnn", "CNN (Preset F)"),
+                            ],
+                        );
+                    }
+                    if self.manifest.features.dlss5 {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_dlss5",
+                            "DLSS 5 Neural Rendering",
+                            "dlss5",
+                            &[
+                                ("off", "Off"),
+                                ("on", "On (needs your nvngx_dlssnr.dll)"),
                             ],
                         );
                     }

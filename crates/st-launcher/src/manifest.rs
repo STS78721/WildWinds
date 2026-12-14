@@ -27,6 +27,8 @@ pub struct TitleManifest {
     pub patches_file: String,
     pub runtime_lib: String,
     pub modules: Vec<String>,
+    #[serde(default)]
+    pub nro_prefix: String,
     pub supported_languages: Vec<LanguageEntry>,
     pub theme: ThemeConfig,
     #[serde(default)]
@@ -78,6 +80,18 @@ pub struct FeatureFlags {
     pub dlss_preset: bool,
     #[serde(default)]
     pub dlss_model: bool,
+    /// 6K and 8K internal resolutions
+    #[serde(default)]
+    pub hires: bool,
+    /// HUD position (16:9 area vs screen edges on non-16:9 shapes)
+    #[serde(default)]
+    pub hud_position: bool,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub dlss5: bool,
+    #[serde(default)]
+    pub stereo: bool,
     #[serde(default)]
     pub shadow_scale: bool,
     #[serde(default)]
@@ -112,6 +126,11 @@ impl Default for FeatureFlags {
             upscaler_preset: false,
             dlss_preset: false,
             dlss_model: false,
+            hires: false,
+            hud_position: false,
+            hdr: false,
+            dlss5: false,
+            stereo: false,
             shadow_scale: false,
             fg_mult: false,
             reflex: false,
@@ -202,6 +221,8 @@ pub struct ExpectedManifest {
     pub title_id: Option<String>,
     #[serde(default)]
     pub display_version: Option<String>,
+    #[serde(default)]
+    pub linked_modules: Vec<String>,
     pub exefs_sha256: BTreeMap<String, String>,
 }
 
@@ -323,6 +344,7 @@ impl TitleManifest {
         map.insert("output_res".to_owned(), "1920x1080".to_owned());
         map.insert("window_size".to_owned(), "1920x1080".to_owned());
         map.insert("aspect".to_owned(), "fit".to_owned());
+        map.insert("hud_position".to_owned(), "16:9".to_owned());
         map.insert("fullscreen".to_owned(), "0".to_owned());
         map.insert("upscaler".to_owned(), "fsr".to_owned());
         map.insert("sharpness".to_owned(), "80".to_owned());
@@ -379,12 +401,25 @@ impl TitleManifest {
         let exp: ExpectedManifest = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse expected manifest {}", expected_path.display()))?;
 
-        let expected_modules: BTreeSet<String> = exp
+        let all_exefs_modules: BTreeSet<String> = exp
             .exefs_sha256
             .keys()
             .filter(|k| *k != "rtld" && *k != "main.npdm")
             .cloned()
             .collect();
+        let expected_modules: BTreeSet<String> = if !exp.linked_modules.is_empty() {
+            let declared: BTreeSet<String> = exp.linked_modules.iter().cloned().collect();
+            let unknown: Vec<_> = declared.difference(&all_exefs_modules).cloned().collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "expected manifest `{}` lists linked_modules not present in exefs_sha256: {unknown:?}",
+                    expected_path.display()
+                );
+            }
+            declared
+        } else {
+            all_exefs_modules
+        };
         let manifest_modules: BTreeSet<String> = self.modules.iter().cloned().collect();
 
         if expected_modules != manifest_modules {

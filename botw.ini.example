@@ -9,6 +9,8 @@ vk_present = fifo
 perf_overlay = off
 # Upscaler: fsr (AMD FSR 1.0 default), dlss, fsr4 (AMD FSR 4.1.2 ML), fsr3 (AMD FSR 3.1.6), xess (Intel XeSS 2), nis, mako, bilinear, off
 upscaler = fsr
+# Temporal upscaler quality preset (applies to dlss, fsr4, fsr3, xess only; spatial/off modes always render 100%):
+# native (100%), ultra_quality (77%), quality (67%), balanced (59%), performance (50%), ultra_performance (33%)
 upscaler_preset = quality
 sharpness = 80
 dlss_preset = auto
@@ -25,6 +27,7 @@ framewarp = 0
 
 [graphics]
 # Output canvas & HUD resolution (restart): original (1440p), 720, 900, 1080, 1440, 2160 (4K)
+# Temporal upscalers (dlss, fsr4, fsr3, xess) scale internal 3D automatically via upscaler_preset; spatial/off render at 100%.
 resolution = original
 # Shadow map resolution multiplier (restart, smart-capped per tier): 1, 2, 3, 4
 shadow_scale = 1

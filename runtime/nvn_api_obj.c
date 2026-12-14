@@ -790,8 +790,9 @@ NVN_API(nvnWindowSetCrop) {
     int v[4] = {(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4)};
     const tex_t *t0 = (const tex_t *)o->tex[0];
     const RtGameProfile *gp = game_profile();
-    int is_totk = gp && gp->short_name && !strcmp(gp->short_name, "totk");
-    if (!is_totk && t0 && t0->d.width > 0 && t0->d.height > 0) {
+    int is_tier_managed = game_profile_has(GAME_QUIRK_SCALE_RES_TIER) ||
+                          (gp && gp->short_name && (!strcmp(gp->short_name, "totk") || !strcmp(gp->short_name, "botw")));
+    if (!is_tier_managed && t0 && t0->d.width > 0 && t0->d.height > 0) {
         unsigned want[2] = {0};
         res_wanted(want);
         if (want[0] > 1920 && v[2] <= 1920 && v[3] <= 1080 && t0->d.width >= want[0] && v[0] == 0 && v[1] == 0) {
