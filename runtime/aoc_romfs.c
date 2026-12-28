@@ -16,19 +16,33 @@
 #include "host.h"
 #include "platform/platform.h"
 #include "romfs_path.h"
+#include "sha256.h"
 
-typedef struct { uint64_t offset, size; uint32_t name, len; } Row;   // a TOTKRFS1 row, as tools/romfs_index.py writes it
+#include <zstd.h>
+
+typedef struct { uint64_t offset, size; uint32_t name, len; } RowV1;   // TOTKRFS1 row
+typedef struct {
+    uint64_t offset, size, stored_size;
+    uint32_t name;
+    uint16_t len;
+    uint8_t codec, pad;
+} RowV2;   // TOTKRFS2 direct-NUP row
+_Static_assert(sizeof(RowV2) == 32, "aoc v2 row layout");
+typedef struct { uint64_t offset, size, stored_size; uint32_t name, len; uint8_t codec; } Row;
 
 enum { AOC_SLOTS = 256, AOC_MAX_MOUNTS = 8 };
 
 typedef struct {
     char mount_name[32];
     uint32_t mount_index;
+    int is_v2;
     uint8_t *idx;
     size_t idx_size;
     uint64_t rows, strings_off;
     PlatFile *image;
-    uint64_t handles[AOC_SLOTS];   // index row + 1; 0: free
+    uint64_t handles[AOC_SLOTS];          // index row + 1; 0: free
+    uint8_t *handle_buf[AOC_SLOTS];       // decompressed buffer for TOTKRFS2 CODEC_ZSTD entries
+    uint64_t handle_buf_size[AOC_SLOTS];
 } AocMount;
 
 static char aoc_root[1800];             // the exe's folder: where aoc-<index> directories are looked for
@@ -38,9 +52,14 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static AocMount mounts[AOC_MAX_MOUNTS];
 
 static Row row_at(const AocMount *m, uint64_t i) {
-    Row r;
-    memcpy(&r, m->idx + 24 + i * 24, sizeof r);
-    return r;
+    if (m->is_v2) {
+        RowV2 v2;
+        memcpy(&v2, m->idx + 72 + i * 32, sizeof v2);
+        return (Row){v2.offset, v2.size, v2.stored_size, v2.name, v2.len, v2.codec};
+    }
+    RowV1 v1;
+    memcpy(&v1, m->idx + 24 + i * 24, sizeof v1);
+    return (Row){v1.offset, v1.size, v1.size, v1.name, v1.len, 0};
 }
 
 static const char *row_name(const AocMount *m, Row r) { return (const char *)m->idx + m->strings_off + r.name; }
@@ -87,8 +106,19 @@ static void scan_once(void *unused) {
     for (uint32_t i = 0; i < AOC_MAX && aoc_n < AOC_MAX; i++) {
         snprintf(path, sizeof path, "%s/aoc-%u/aoc-index.bin", aoc_root, i);
         if (!plat_file_exists(path)) continue;
-        snprintf(path, sizeof path, "%s/aoc-%u/romfs.bin", aoc_root, i);
-        if (!plat_file_exists(path)) continue;
+        // Accept both TOTKRFS2 direct-NUP (self-contained aoc-index.bin pointing into the .nup)
+        // and TOTKRFS1 packed (aoc-index.bin + romfs.bin).
+        int ok = 0;
+        PlatFile *ix = plat_file_open(path);
+        if (ix) {
+            uint8_t magic[8] = {0};
+            if (plat_file_pread(ix, magic, 8, 0) == 8 && !memcmp(magic, "TOTKRFS2", 8)) ok = 1;
+            plat_file_close(ix);
+        }
+        if (!ok) {
+            snprintf(path, sizeof path, "%s/aoc-%u/romfs.bin", aoc_root, i);
+            if (!plat_file_exists(path)) continue;
+        }
         aoc_ids[aoc_n++] = i;
     }
     rt_log("aoc: %d add-on content%s next to the executable", aoc_n, aoc_n == 1 ? "" : "s");
@@ -153,6 +183,7 @@ int aoc_handle(uint64_t h) {
 }
 
 static void free_mount_locked(AocMount *m) {
+    for (int j = 0; j < AOC_SLOTS; j++) free(m->handle_buf[j]);
     if (m->image) plat_file_close(m->image);
     free(m->idx);
     memset(m, 0, sizeof *m);
@@ -201,31 +232,83 @@ uint32_t aoc_mount(const char *name, uint32_t index) {
     if (!m->idx) mfatal(m, "add-on content %u has no readable index %s", index, path);
     mneed(m, size >= 24 && size < (64 << 20), "index size");
     m->idx_size = (size_t)size;
-    mneed(m, !memcmp(m->idx, "TOTKRFS1", 8), "index format");
-    memcpy(&m->rows, m->idx + 8, 8);
-    memcpy(&m->strings_off, m->idx + 16, 8);
-    mneed(m, m->rows < 1000000 && m->strings_off == 24 + m->rows * 24 && m->strings_off < m->idx_size, "index layout");
-    snprintf(path, sizeof path, "%s/aoc-%u/romfs.bin", aoc_root, index);
-    m->image = plat_file_open(path);
-    if (!m->image) mfatal(m, "add-on content %u has no readable image %s", index, path);
-    PlatFileId id;
-    mneed(m, plat_file_id(m->image, &id), "image size");
-    const char *previous = NULL;
-    for (uint64_t i = 0; i < m->rows; i++) {
-        Row r = row_at(m, i);
-        mneed(m, r.offset <= id.size && r.size <= id.size - r.offset &&
-                     r.name < m->idx_size - m->strings_off && r.len > 1 && r.len <= m->idx_size - m->strings_off - r.name &&
-                     row_name(m, r)[r.len - 1] == 0 && strlen(row_name(m, r)) == r.len - 1,
-              "index row");
-        mneed(m, !previous || strcmp(previous, row_name(m, r)) < 0, "sorted paths");
-        previous = row_name(m, r);
+    if (!memcmp(m->idx, "TOTKRFS2", 8)) {
+        mneed(m, m->idx_size >= 72, "v2 index size");
+        m->is_v2 = 1;
+        uint64_t v2_nup_size = 0;
+        uint32_t v2_nup_path_len = 0, v2_flags = 0;
+        uint8_t v2_toc_sha[32];
+        memcpy(&m->rows, m->idx + 8, 8);
+        memcpy(&m->strings_off, m->idx + 16, 8);
+        memcpy(&v2_nup_size, m->idx + 24, 8);
+        memcpy(v2_toc_sha, m->idx + 32, 32);
+        memcpy(&v2_nup_path_len, m->idx + 64, 4);
+        memcpy(&v2_flags, m->idx + 68, 4);
+        mneed(m, m->rows < 1000000 && m->strings_off == 72 + m->rows * 32 &&
+                     m->strings_off <= m->idx_size && v2_nup_path_len > 1 &&
+                     v2_nup_path_len <= m->idx_size - m->strings_off &&
+                     m->idx[m->strings_off + v2_nup_path_len - 1] == 0 && v2_flags == 0,
+              "v2 index layout");
+        const char *emb = (const char *)(m->idx + m->strings_off);
+        m->image = plat_file_open(emb);
+        if (m->image) {
+            snprintf(path, sizeof path, "%s", emb);
+        } else {
+            const char *base = plat_last_sep(emb);
+            base = base ? base + 1 : emb;
+            snprintf(path, sizeof path, "%s/%s", aoc_root, base);
+            m->image = plat_file_open(path);
+        }
+        if (!m->image) mfatal(m, "add-on content %u direct-NUP target %s missing", index, emb);
+        PlatFileId id;
+        mneed(m, plat_file_id(m->image, &id) && id.size == v2_nup_size && id.size >= 0x80, "v2 nup size");
+        uint8_t sb[0x80];
+        mneed(m, plat_file_pread(m->image, sb, sizeof sb, 0) == (int64_t)sizeof sb, "v2 nup superblock");
+        mneed(m, !memcmp(sb, "NUP\x01", 4) && !memcmp(sb + 24, v2_toc_sha, 32), "v2 nup toc sha");
+        const char *previous = NULL;
+        for (uint64_t i = 0; i < m->rows; i++) {
+            Row r = row_at(m, i);
+            mneed(m, r.codec <= 1 && (r.codec != 0 || r.stored_size == r.size) &&
+                         r.offset <= id.size && r.stored_size <= id.size - r.offset &&
+                         r.name < m->idx_size - m->strings_off && r.len > 1 &&
+                         r.len <= m->idx_size - m->strings_off - r.name &&
+                         row_name(m, r)[r.len - 1] == 0 && strlen(row_name(m, r)) == r.len - 1,
+                  "v2 index row");
+            mneed(m, !previous || strcmp(previous, row_name(m, r)) < 0, "sorted paths");
+            previous = row_name(m, r);
+        }
+    } else {
+        mneed(m, !memcmp(m->idx, "TOTKRFS1", 8), "index format");
+        m->is_v2 = 0;
+        memcpy(&m->rows, m->idx + 8, 8);
+        memcpy(&m->strings_off, m->idx + 16, 8);
+        mneed(m, m->rows < 1000000 && m->strings_off == 24 + m->rows * 24 && m->strings_off < m->idx_size, "index layout");
+        snprintf(path, sizeof path, "%s/aoc-%u/romfs.bin", aoc_root, index);
+        m->image = plat_file_open(path);
+        if (!m->image) mfatal(m, "add-on content %u has no readable image %s", index, path);
+        PlatFileId id;
+        mneed(m, plat_file_id(m->image, &id), "image size");
+        const char *previous = NULL;
+        for (uint64_t i = 0; i < m->rows; i++) {
+            Row r = row_at(m, i);
+            mneed(m, r.offset <= id.size && r.size <= id.size - r.offset &&
+                         r.name < m->idx_size - m->strings_off && r.len > 1 && r.len <= m->idx_size - m->strings_off - r.name &&
+                         row_name(m, r)[r.len - 1] == 0 && strlen(row_name(m, r)) == r.len - 1,
+                  "index row");
+            mneed(m, !previous || strcmp(previous, row_name(m, r)) < 0, "sorted paths");
+            previous = row_name(m, r);
+        }
     }
     memset(m->handles, 0, sizeof m->handles);
+    memset(m->handle_buf, 0, sizeof m->handle_buf);
+    memset(m->handle_buf_size, 0, sizeof m->handle_buf_size);
     m->mount_index = index;
     snprintf(m->mount_name, sizeof m->mount_name, "%s", name);
     uint64_t nrows = m->rows;
+    int is_v2 = m->is_v2;
     plat_mutex_unlock(&lock);
-    rt_log("fs mount %s: -> add-on content %u, %llu files, %s", name, index, (unsigned long long)nrows, path);
+    rt_log("fs mount %s: -> add-on content %u (%s), %llu files, %s", name, index,
+           is_v2 ? "TOTKRFS2 direct-NUP" : "TOTKRFS1", (unsigned long long)nrows, path);
     return 0;
 }
 
@@ -262,14 +345,52 @@ uint32_t aoc_open(uint64_t *out, const char *path, int mode) {
         plat_mutex_unlock(&lock);
         return FS_R_PATH_NOT_FOUND;
     }
+    uint8_t *zbuf = NULL;
+    uint64_t zsize = 0;
+    if (m->is_v2) {
+        Row r = row_at(m, i);
+        if (r.codec == 1 && r.size > 0) {
+            uint8_t *comp = malloc((size_t)r.stored_size);
+            zbuf = malloc((size_t)r.size);
+            if (!comp || !zbuf) {
+                free(comp);
+                free(zbuf);
+                plat_mutex_unlock(&lock);
+                rt_fatal("aoc: zstd out of memory (%llu bytes)", (unsigned long long)r.size);
+            }
+            uint64_t done = 0;
+            while (done < r.stored_size) {
+                uint32_t chunk = r.stored_size - done > (1u << 20) ? (1u << 20) : (uint32_t)(r.stored_size - done);
+                int64_t got = plat_file_pread(m->image, comp + done, chunk, r.offset + done);
+                if (got <= 0) {
+                    free(comp);
+                    free(zbuf);
+                    plat_mutex_unlock(&lock);
+                    rt_fatal("aoc: zstd read failure at %#llx", (unsigned long long)(r.offset + done));
+                }
+                done += (uint64_t)got;
+            }
+            size_t dec = ZSTD_decompress(zbuf, (size_t)r.size, comp, (size_t)r.stored_size);
+            free(comp);
+            if (ZSTD_isError(dec) || dec != (size_t)r.size) {
+                free(zbuf);
+                plat_mutex_unlock(&lock);
+                rt_fatal("aoc: zstd decompress failed (%s)", ZSTD_getErrorName(dec));
+            }
+            zsize = r.size;
+        }
+    }
     uint64_t mi = (uint64_t)(m - mounts);
     for (int j = 1; j < AOC_SLOTS; j++)
         if (!m->handles[j]) {
             m->handles[j] = i + 1;
+            m->handle_buf[j] = zbuf;
+            m->handle_buf_size[j] = zsize;
             *out = AOC_HANDLE_BASE + mi * AOC_SLOTS + (uint64_t)j;
             plat_mutex_unlock(&lock);
             return 0;
         }
+    free(zbuf);
     plat_mutex_unlock(&lock);
     rt_fatal("aoc: file handle table full (%d) on mount %s", AOC_SLOTS, m->mount_name);
     return FS_R_INVALID;
@@ -296,7 +417,18 @@ uint32_t aoc_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint6
         plat_mutex_unlock_shared(&lock);
         return FS_R_INVALID;
     }
+    uint64_t slot = (h - AOC_HANDLE_BASE) % AOC_SLOTS;
+    const uint8_t *zb = m->handle_buf[slot];
     uint64_t n = size < r.size - (uint64_t)offset ? size : r.size - (uint64_t)offset;
+    if (zb) {
+        if (n) {
+            mem_thaw((uintptr_t)buffer, (size_t)n);
+            memcpy(buffer, zb + (uint64_t)offset, (size_t)n);
+        }
+        plat_mutex_unlock_shared(&lock);
+        *out = n;
+        return 0;
+    }
     uint64_t done = 0;
     while (done < n) {
         uint32_t chunk = n - done > (1u << 20) ? (1u << 20) : (uint32_t)(n - done);
@@ -326,8 +458,15 @@ void aoc_close(uint64_t h) {
     uint64_t rel = h - AOC_HANDLE_BASE;
     uint64_t mi = rel / AOC_SLOTS, slot = rel % AOC_SLOTS;
     plat_mutex_lock(&lock);
-    if (mi < AOC_MAX_MOUNTS && slot < AOC_SLOTS) mounts[mi].handles[slot] = 0;
+    uint8_t *zb = NULL;
+    if (mi < AOC_MAX_MOUNTS && slot < AOC_SLOTS) {
+        mounts[mi].handles[slot] = 0;
+        zb = mounts[mi].handle_buf[slot];
+        mounts[mi].handle_buf[slot] = NULL;
+        mounts[mi].handle_buf_size[slot] = 0;
+    }
     plat_mutex_unlock(&lock);
+    free(zb);
 }
 
 uint32_t aoc_entry_type(int *out, const char *path) {

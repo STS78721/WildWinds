@@ -1,5 +1,37 @@
 # Changelog
 
+## SteelTemple WildWinds 0.2.2 — Audio Crackle & Tower Cutscene Fix, `.nup` & Loose-Folder RomFS Fix, Instant Relink & RecompLauncher Support
+
+Stability, audio, setup-compatibility, and launcher quality-of-life release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`), fixing periodic ADPCM music crackles and tower-rising cutscene audio/shaders (`#1`), trailing-TOC Switch 2 `.nup` dumps and direct loose-folder `TOTKRFS3` RomFS loading (`#3`), RecompLauncher integration (`#2`), non-ReBAR PCIe BAR saturation, and fast runtime relinking.
+
+### Highlights
+
+- **Fixed Periodic Music Crackle & Cutscene Audio Pulsing (`runtime/audio_mixer.c`, `runtime/audren.c`, `#1`):**
+  - Streamed 48 kHz ADPCM music wave buffers with `end_of_stream = 1` and a queued next buffer now continue seamlessly within the same 240-sample render block instead of inserting a 64-frame (`1.33 ms`) silence gap every `0.3 s`.
+  - Resets `played_samples` cleanly at the `end_of_stream` boundary while continuing into the next valid buffer, eliminating `0.3 s` on/off music pulsing and desync during cutscenes.
+- **Fixed Tower-Rising Cutscene Shaders & Stalls (`lower_to_maxwell.h` & `st-sm86`, `#1`):**
+  - Added Ampere lowering support for `0x8a5` (`UIMAD.WIDE.U32` immediate), `0x4a4` (uniform immediate `IMAD`), and predicated-`EXIT` programs ending with an unconditional self-`BRA` followed by `NOP` padding — resolving the garbled tower-rising cutscene and ~14 s shader stall.
+- **Fixed Trailing-TOC `.nup` Containers & Direct Loose-Folder `TOTKRFS3` RomFS (`st-romfs`, `runtime/romfs.c`, `#3`):**
+  - `st-recomp.exe` (`Nup::open` / `parse_toc`) now accepts valid Switch 2 `.nup` containers that store blobs ahead of a trailing hash-covered TOC (`blob_offset < toc_end`) as well as non-16-byte-aligned extents (e.g. 4-byte-aligned zstd extents), while preserving full TOC + per-file SHA-256 and non-overlap bounds verification.
+  - Added the `TOTKRFS3` direct in-place loose-folder RomFS reader to `runtime/romfs.c`, so loose `exefs/` + `romfs/` setups launch directly with zero disk duplication alongside `TOTKRFS2` (`.nup`) and `TOTKRFS1` (`romfs_packed/`).
+- **RecompLauncher Support (`recomplauncher.json` + headless `--prepare`, `#2`):**
+  - Ships `recomplauncher.json` in both the repository and packaged releases (Windows & Linux), launching `botw.exe` directly, exposing `botw.ini` settings using native `Section/Key` paths, and wiring headless `WildWindsLauncher --prepare --game {input:game}` setup & relinking.
+- **Fast ~2 s `Update & Relink` & Launcher UX Upgrades (`st-launcher`, `st-cli`):**
+  - Preserves header/file timestamps on unchanged files during in-place updates, syncs lifted-code headers (`cpu.h`/`simd.h`/`simd_fp.h`) with write-if-changed + `-MMD` depfiles, and skips re-lifting unchanged modules via `.st-lift-stamp` so future runtime updates relink in seconds instead of recompiling all generated `.o` files.
+  - Added non-blocking startup update checks, Wayland `app_id` / X11 `WM_CLASS` (`botwns2-launcher`) + Linux `.desktop` `StartupWMClass`, and 1-click **Backup Saves** / **Reset Save Profile** (with automatic backup first) in Diagnostics.
+- **Vulkan Stability & Non-ReBAR GPU Protection (`vk_exec_draw.c`, `vk_usnap.c`, `vk_pipeline.c`):**
+  - Added `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` checks and graceful `Z.img[di].sview` fallback in `storage_dummy()` to prevent rare mid-session stand-in view crashes.
+  - Kept `vk_usnap` uniform snapshot arenas out of small 214–256 MiB non-ReBAR PCIe BAR heaps (`heap 2`), using host-visible memory unless full ReBAR (`>= 512 MiB`) or UMA is present.
+  - Flushes `--prepare-shaders` progress every 50 variants so slower AMD/CPU shader warming never trips the launcher idle watchdog.
+
+### Install & Update
+
+- **In-Place Update (Recommended):** Open **WildWindsLauncher** → **Check Updates** → **Update & Relink v0.2.2** (or extract `SteelTemple-WildWinds-0.2.2-Update.zip` over your install folder). Saves, `botw.ini`, DLC packs (`aoc-1..3`), and mods are preserved.
+- **New Install:** Run `SteelTemple-WildWinds-0.2.2-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-WildWinds-0.2.2-Portable-StandAlone.zip`.
+- **Linux / Steam Deck:** Download `SteelTemple-WildWinds-0.2.2-x86_64.AppImage`.
+
+---
+
 ## SteelTemple WildWinds 0.2.1 — Reversed BotW v1.9.0 Native Resolution & Live 3D Scene Hooks, 4K Pool Unlock & Unified Temporal Upscaling
 
 Resolution architecture and upscaling clarity release for **SteelTemple WildWinds** (`v1.9.0`, Title ID `04007EF00011E001`), replacing fixed `2560x1440` docked output with **7 reversed Breath of the Wild Switch 2 v1.9.0 native resolution and live 3D scene-scale hooks**, unlocking true native **`4K (3840x2160)`** rendering with an automatic `DynamicTextureAllocator` pool expansion (`460 MiB → 716 MiB` above 1440p), and unifying all four temporal upscalers (**NVIDIA DLSS 4/4.5**, **AMD FSR 4.1.2 ML**, **AMD FSR 3.1.6**, and **Intel XeSS 2**) on a single automatic 6-preset `Quality preset` control.

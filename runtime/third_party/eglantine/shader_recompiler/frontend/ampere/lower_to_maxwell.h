@@ -302,7 +302,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
         uses_uniform_bank |= op == 0x3c4 || op == 0x2bd || op == 0xc0c || op == 0x986 ||
                              op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 ||
                              op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 ||
-                             op == 0xc45 || op == 0x2a4 || op == 0x891 || op == 0x890 ||
+                             op == 0xc45 || op == 0x2a4 || op == 0x4a4 || op == 0x891 || op == 0x890 ||
                              op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 ||
                              op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb ||
                              op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xe23 ||
@@ -311,7 +311,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
                              op == 0x291 || op == 0x981 || op == 0xc13 || op == 0xc10 ||
                              op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 ||
                              op == 0xd05 || ((op == 0x984 || op == 0x988) && instruction.Bits(91, 1)) ||
-                             op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 ||
+                             op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0x8a5 || op == 0xd06 ||
                              op == 0xd08 || op == 0x299 || op == 0xc09 ||
                              (op == 0x81c && instruction.Bits(67, 1)) || op == 0xf60 ||
                              op == 0x987 || (op == 0x983 && instruction.Bits(91, 1)) ||
@@ -460,16 +460,16 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
             clear_pred(insn.Bits(81, 3));
         }
         if (op == 0x28c || op == 0x88c || op == 0xa8c || op == 0x89c || op == 0x886 ||
-            op == 0x2a5 || op == 0x9c3) {
+            op == 0x2a5 || op == 0x8a5 || op == 0x9c3) {
             clear_upred(insn.Bits(81, 3));
             clear_upred(insn.Bits(84, 3));
         }
         const bool uniform_dst =
-            op == 0x2a4 || op == 0x8a4 || op == 0x891 || op == 0x890 || op == 0x290 ||
+            op == 0x2a4 || op == 0x4a4 || op == 0x8a4 || op == 0x891 || op == 0x890 || op == 0x290 ||
             op == 0x292 || op == 0x092 || op == 0x892 || op == 0x291 || op == 0x896 ||
             op == 0x899 || op == 0x499 || op == 0x882 || op == 0xc82 || op == 0xab9 || op == 0xabb ||
             op == 0x883 || op == 0x3c2 || op == 0x2bd || op == 0x2be ||
-            op == 0x2bf || op == 0x886 || op == 0x2a5 || op == 0x9c3;
+            op == 0x2bf || op == 0x886 || op == 0x2a5 || op == 0x8a5 || op == 0x9c3;
         if (uniform_dst) {
             if (uses_uniform_bank) {
                 const u32 ur = uniform_register(insn.Bits(16, 8));
@@ -512,7 +512,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
                         }
                     } else {
                         st.reg[ur] = {};
-                        if ((((op == 0xab9 || op == 0xabb) && insn.Bits(73, 3) == 5) || op == 0x2a5) &&
+                        if ((((op == 0xab9 || op == 0xabb) && insn.Bits(73, 3) == 5) || op == 0x2a5 || op == 0x8a5) &&
                             ur + 1 < 246)
                             st.reg[ur + 1] = {};
                     }
@@ -767,7 +767,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
         // A USHF by an immediate under a UPn guard (Pokopia's night compute shaders: @UP0) becomes
         // the SHF of 0x819 on the mapped registers; unguarded ones keep their own case below.
         const bool guarded_ushf = opcode == 0x899 && insn.Bits(12, 4) != 7;
-        if (opcode == 0x2a4 || opcode == 0x8a4 || opcode == 0x891 || opcode == 0x890 || opcode == 0x290 ||
+        if (opcode == 0x2a4 || opcode == 0x4a4 || opcode == 0x8a4 || opcode == 0x891 || opcode == 0x890 || opcode == 0x290 ||
             opcode == 0x292 || opcode == 0x092 || opcode == 0x892 || opcode == 0x291 || opcode == 0x896 ||
             guarded_ushf) {
             // A UPn guard is swapped into P(6-n) around the op; lowerings that would clobber the
@@ -797,7 +797,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
                 insn.words[2] = (insn.words[2] & ~(7U << 17)) | ((6 - uniform_output) << 17);
             }
             // 0x896 UPRMT URd, URa, imm, URc becomes PRMT on the mapped registers (0x816).
-            opcode = opcode == 0x899 ? 0x819 : opcode == 0x896 ? 0x816 : opcode == 0x2a4 ? 0x224 : opcode == 0x8a4 ? 0x824 : opcode == 0x891 ? 0x811 : opcode == 0x890 ? 0x810
+            opcode = opcode == 0x899 ? 0x819 : opcode == 0x896 ? 0x816 : opcode == 0x2a4 ? 0x224 : opcode == 0x4a4 ? 0x424 : opcode == 0x8a4 ? 0x824 : opcode == 0x891 ? 0x811 : opcode == 0x890 ? 0x810
                    : opcode == 0x292 || opcode == 0x092 ? 0x212 : opcode == 0x892 ? 0x812 : opcode == 0x291 ? 0x211 : 0x210;
         }
         const bool uniform_predication = opcode == 0xabb || opcode == 0xab9 || opcode == 0xc82 || opcode == 0x882;
@@ -1396,15 +1396,17 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             multiply_low(insn.Bits(24, 8), insn.Bits(32, 8), insn.Bits(64, 8), false);
             break;
         }
-        case 0x2a5: { // UIMAD.WIDE.U32 UR(d):UR(d+1) = URa * URb + URc:UR(c+1)
-            const u32 a = uniform_register(insn.Bits(24, 8)), b = uniform_register(insn.Bits(32, 8));
+        case 0x2a5: case 0x8a5: { // UIMAD.WIDE.U32 UR(d):UR(d+1) = URa * (URb|imm) + URc:UR(c+1)
+            const u32 a = uniform_register(insn.Bits(24, 8));
+            const u32 b = opcode == 0x2a5 ? uniform_register(insn.Bits(32, 8)) : 248U;
             const u32 c = insn.Bits(64, 8);
             const u32 c_low = uniform_register(c), c_high = c == 63 ? 255U : uniform_register(c + 1);
             const u32 d_low = uniform_register(insn.Bits(16, 8)), d_high = uniform_register(insn.Bits(16, 8) + 1);
-            if (native_predicate != 7 || (insn.words[1] & ~0xffU) || (insn.words[2] & ~0xffU) != 0x0f8e0000 ||
+            if (native_predicate != 7 || (opcode == 0x2a5 && (insn.words[1] & ~0xffU)) || (insn.words[2] & ~0xffU) != 0x0f8e0000 ||
                 (insn.Bits(16, 8) & 1) || (c != 63 && (c & 1)) || a == ~0U || b == ~0U || c_low == ~0U ||
                 c_high == ~0U || d_low == ~0U || d_high == ~0U || d_low == 255)
                 return fail(index, "native uniform wide multiply mode");
+            if (opcode == 0x8a5) mov_imm(248, insn.words[1]);
             // High word in R253 (base-2^16 long multiplication, as IMAD.HI), low word in R250.
             xmad(250, a, b, 255, false, false, 0, false);
             xmad(251, a, b, 250, true, false, 2, false);
@@ -4859,8 +4861,18 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if (target < 0 || target % 16) return fail(index, "native branch destination alignment");
             relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16});
             emit(0xe24000000000000fULL | branch_predicate);
-            if (computed_branch && target == s64{index} * 16 && branch_predicate == (u64{7} << 16))
-                return finish(index); // the closing self-branch
+            if (target == s64{index} * 16 && branch_predicate == (u64{7} << 16)) {
+                if (computed_branch) return finish(index); // the closing self-branch
+                bool only_nops = true;
+                for (u32 k = index + 1; k < code.size(); ++k) {
+                    const u32 kop = code[k].Bits(0, 12);
+                    if (kop != 0x918 && code[k].Bits(12, 4) != 15) {
+                        only_nops = false;
+                        break;
+                    }
+                }
+                if (only_nops) return finish(index);
+            }
             break;
         }
         case 0x94d: { // EXIT

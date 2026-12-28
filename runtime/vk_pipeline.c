@@ -4591,7 +4591,10 @@ static void lb_warm_worker(void *arg) {
         plat_mutex_lock(&LB.stat);
         uint64_t d = ++LB.done;
         plat_mutex_unlock(&LB.stat);
-        if (d % 4000 == 0) lb_report("preparation progress");
+        if (d % 50 == 0) {
+            lb_report("preparation progress");
+            fflush(stdout);
+        }
     }
 }
 

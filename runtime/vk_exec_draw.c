@@ -439,24 +439,37 @@ static const struct { VkImageType t; VkImageViewType vt; uint32_t layers; VkSamp
 
 // A 1x1 stand-in image of view type dinfo[i] in `fmt`, moved to GENERAL by the upload batch (which reaches the queue before
 // the submission that uses it). *sview is the view a storage descriptor takes (a cube becomes a 2D array).
-static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
+static int try_make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
     VkCtx *c = vk_ctx();
     int ms = dinfo[i].s != VK_SAMPLE_COUNT_1_BIT;
+    *image = VK_NULL_HANDLE;
+    *alloc = NULL;
+    *view = VK_NULL_HANDLE;
+    *sview = VK_NULL_HANDLE;
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = dinfo[i].f, .imageType = dinfo[i].t,
                             .format = fmt, .extent = {1, 1, 1}, .mipLevels = 1, .arrayLayers = dinfo[i].layers,
                             .samples = dinfo[i].s, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (ms ? 0 : VK_IMAGE_USAGE_STORAGE_BIT),
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) rt_fatal("vk: stand-in image %d failed", i);
+    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) return 0;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *image,
                                 .viewType = dinfo[i].vt, .format = fmt,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, dinfo[i].layers}};
-    if (vkCreateImageView(c->device, &vi, NULL, view) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+    if (vkCreateImageView(c->device, &vi, NULL, view) != VK_SUCCESS) {
+        vmaDestroyImage(c->vma, *image, *alloc);
+        *image = VK_NULL_HANDLE, *alloc = NULL;
+        return 0;
+    }
     *sview = *view;
     if (!ms && (dinfo[i].vt == VK_IMAGE_VIEW_TYPE_CUBE || dinfo[i].vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        if (vkCreateImageView(c->device, &vi, NULL, sview) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+        if (vkCreateImageView(c->device, &vi, NULL, sview) != VK_SUCCESS) {
+            vkDestroyImageView(c->device, *view, NULL);
+            vmaDestroyImage(c->vma, *image, *alloc);
+            *image = VK_NULL_HANDLE, *alloc = NULL, *view = VK_NULL_HANDLE, *sview = VK_NULL_HANDLE;
+            return 0;
+        }
     }
     VkImageMemoryBarrier2 bar = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -468,6 +481,11 @@ static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bar};
     vkCmdPipelineBarrier2(cb, &di);
     vk_upload_end();
+    return 1;
+}
+
+static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
+    if (!try_make_dummy(i, fmt, image, alloc, view, sview)) rt_fatal("vk: stand-in image/view %d failed", i);
 }
 
 // Storage image stand-ins in the format a shader declares (GfxShaderRes.format: Ryujinx TextureFormat order); Vulkan wants
@@ -487,13 +505,24 @@ static struct { int used, di; VkFormat fmt; VkImage image; VmaAllocation alloc; 
 static VkImageView storage_dummy(int di, int code) {
     VkFormat fmt = code > 0 && code < 40 ? tex_format[code] : VK_FORMAT_R8G8B8A8_UNORM;
     if (fmt == VK_FORMAT_R8G8B8A8_UNORM || dinfo[di].s != VK_SAMPLE_COUNT_1_BIT) return Z.img[di].sview;
+    for (int i = 0; i < 48 && SD[i].used; i++) {
+        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview ? SD[i].sview : Z.img[di].sview;
+    }
+    VkCtx *c = vk_ctx();
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(c->phys, fmt, &fp);
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     for (int i = 0; i < 48; i++) {
         if (!SD[i].used) {
             SD[i].used = 1, SD[i].di = di, SD[i].fmt = fmt;
-            make_dummy(di, fmt, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview);
+            if ((fp.optimalTilingFeatures & need) != need ||
+                !try_make_dummy(di, fmt, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview)) {
+                SD[i].image = VK_NULL_HANDLE, SD[i].alloc = NULL;
+                SD[i].view = VK_NULL_HANDLE, SD[i].sview = VK_NULL_HANDLE;
+                return Z.img[di].sview;
+            }
             return SD[i].sview;
         }
-        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview;
     }
     return Z.img[di].sview;
 }

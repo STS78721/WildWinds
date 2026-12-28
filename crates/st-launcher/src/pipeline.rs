@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -234,9 +234,11 @@ pub fn sync_runtime_assets(
                 }
                 let sc_dir = root.join("shader-cache");
                 if sc_dir.is_dir() && !want_short.is_empty() {
-                    // Remove stale packed shader cache built with an older translator ID
-                    if fs::remove_file(sc_dir.join("shader-cache.pack")).is_ok() {
-                        rep.stale_caches_cleared += 1;
+                    // Remove stale packed shader caches built with an older translator ID
+                    for stale_pack in ["shader-cache.pack", "shader-cache-user.pack"] {
+                        if fs::remove_file(sc_dir.join(stale_pack)).is_ok() {
+                            rep.stale_caches_cleared += 1;
+                        }
                     }
                     if let Ok(entries) = fs::read_dir(&sc_dir) {
                         for entry in entries.flatten() {
@@ -354,6 +356,24 @@ fn inspect_totkrfs2_nup_path(index_path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn inspect_totkrfs3_dir_path(index_path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(index_path).ok()?;
+    if bytes.len() < 48 || &bytes[0..8] != b"TOTKRFS3" {
+        return None;
+    }
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let root_path_len = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
+    if root_path_len <= 1 || strings_offset.checked_add(root_path_len)? > bytes.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[strings_offset..strings_offset + root_path_len - 1]).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
 pub fn inspect_install_status(
     manifest: &TitleManifest,
     root: &Path,
@@ -371,12 +391,14 @@ pub fn inspect_install_status(
             .all(|m| exefs_dir.join(m).is_file());
 
     let romfs_packed = root.join("romfs_packed");
-    let direct_nup_ready = inspect_totkrfs2_nup_path(&root.join("romfs-index.bin"))
-        .is_some_and(|p| p.is_file());
+    let index_path = root.join("romfs-index.bin");
+    let direct_nup_ready = inspect_totkrfs2_nup_path(&index_path).is_some_and(|p| p.is_file());
+    let direct_loose_ready = inspect_totkrfs3_dir_path(&index_path).is_some_and(|p| p.is_dir());
     let romfs_ready = (romfs_packed.join("romfs.bin").is_file()
         && romfs_packed.join("index.json").is_file())
-        || (root.join("romfs").join("romfs.bin").is_file() && root.join("romfs-index.bin").is_file())
+        || (root.join("romfs").join("romfs.bin").is_file() && index_path.is_file())
         || direct_nup_ready
+        || direct_loose_ready
         || root.join("romfs").is_dir();
 
     let expected_stamp = compute_expected_build_stamp(manifest, bundle_dir);
@@ -671,6 +693,14 @@ fn run_setup_pipeline_inner(
             nup_args.push("--title-id".to_owned());
             nup_args.push(manifest.title_id.trim().to_owned());
         }
+        if !manifest.nro_prefix.trim().is_empty() {
+            let nro_out = root.join("work").join("nro");
+            fs::create_dir_all(&nro_out)?;
+            nup_args.push("--extract-nros-to".to_owned());
+            nup_args.push(nro_out.display().to_string());
+            nup_args.push("--extract-nros-prefix".to_owned());
+            nup_args.push(manifest.nro_prefix.trim().to_owned());
+        }
         run_streaming_command(&st_recomp, &nup_args, root, &[], prog)?;
         (extract_out.join("exefs"), dump_source.to_path_buf())
     } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs_packed").is_dir() {
@@ -682,6 +712,11 @@ fn run_setup_pipeline_inner(
         && nup_p.is_file()
     {
         (dump_source.join("exefs"), nup_p)
+    } else if dump_source.join("exefs").is_dir()
+        && let Some(loose_p) = inspect_totkrfs3_dir_path(&dump_source.join("romfs-index.bin"))
+        && loose_p.is_dir()
+    {
+        (dump_source.join("exefs"), loose_p)
     } else if dump_source.join("main").is_file() {
         let sibling_romfs = dump_source
             .parent()
@@ -695,9 +730,12 @@ fn run_setup_pipeline_inner(
         );
     };
 
-    // Step 2: Verify ExeFS hashes (auto-detects supported game versions via alt_expected_jsons)
+    // Step 2: Verify ExeFS hashes (auto-detects supported game versions via alt_expected_jsons).
+    // For titles whose `subsdk0` is a runtime-loaded RomFS NRO0 (e.g., Camelot's `basic.nrs` in Mario Tennis Fever),
+    // a real dump's ExeFS only contains `main`, `main.npdm`, `rtld`, `sdk` until we run the headless capture pass.
     set_stage(prog, "2/5 Verifying ExeFS SHA-256 hashes...", 0.25);
     let mut matched_expected: Option<PathBuf> = None;
+    let mut prenro_expected: Option<(PathBuf, PathBuf, Option<String>)> = None;
     let mut last_verify_err = None;
     for cand in &expected_cands {
         match run_streaming_command(
@@ -727,6 +765,64 @@ fn run_setup_pipeline_inner(
             Err(e) => {
                 last_verify_err = Some(e);
             }
+        }
+    }
+    if matched_expected.is_none()
+        && !src_exefs.join("subsdk0").is_file()
+        && src_exefs.join("main").is_file()
+        && src_exefs.join("sdk").is_file()
+        && manifest.modules.iter().any(|m| m == "subsdk0")
+    {
+        for cand in &expected_cands {
+            let Ok(raw_json) = fs::read_to_string(cand) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+                continue;
+            };
+            let want_sub_sha = val
+                .get_mut("exefs_sha256")
+                .and_then(|m| m.as_object_mut())
+                .and_then(|obj| obj.remove("subsdk0"))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let Some(want_sha) = want_sub_sha else {
+                continue;
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("wraps");
+            }
+            let tmp_exp = root.join("work").join("expected-prenro.json");
+            let _ = fs::create_dir_all(root.join("work"));
+            if fs::write(&tmp_exp, serde_json::to_string_pretty(&val)?).is_err() {
+                continue;
+            }
+            if run_streaming_command(
+                &st_recomp,
+                &[
+                    "verify-exefs".to_owned(),
+                    "--exefs".to_owned(),
+                    src_exefs.display().to_string(),
+                    "--expected".to_owned(),
+                    tmp_exp.display().to_string(),
+                ],
+                root,
+                &[],
+                prog,
+            )
+            .is_ok()
+            {
+                push_log(
+                    prog,
+                    format!(
+                        "Base ExeFS verified against {} (subsdk0 will be synthesized automatically from RomFS runtime NRO).",
+                        cand.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                );
+                matched_expected = Some(cand.clone());
+                prenro_expected = Some((cand.clone(), tmp_exp, Some(want_sha)));
+                break;
+            }
+            let _ = fs::remove_file(&tmp_exp);
         }
     }
     let expected = match matched_expected {
@@ -891,47 +987,319 @@ fn run_setup_pipeline_inner(
         );
         src_romfs.clone()
     } else {
-        set_stage(prog, "3/5 Packing RomFS image...", 0.42);
+        set_stage(
+            prog,
+            "3/5 Indexing loose RomFS folder directly in-place (zero disk duplication)...",
+            0.42,
+        );
+        push_log(
+            prog,
+            format!(
+                "Direct in-place loose RomFS ready (TOTKRFS3, zero copy): {}",
+                src_romfs.display()
+            ),
+        );
+        src_romfs.clone()
+    };
+
+    // Automatic Pure-Rust runtime NRO0 -> subsdk0 capture pass when the dump's ExeFS omits subsdk0
+    // (e.g., Camelot titles like Mario Tennis Fever whose `basic.nrs` NRO0 lives inside RomFS archive `42`).
+    if let Some((full_expected, tmp_prenro_exp, want_sub_sha)) = prenro_expected {
+        set_stage(
+            prog,
+            "3.5/5 Capturing runtime NRO0 from RomFS to synthesize subsdk0...",
+            0.50,
+        );
+        let pre_mods: Vec<String> = manifest
+            .modules
+            .iter()
+            .filter(|m| m.as_str() != "subsdk0")
+            .cloned()
+            .collect();
+        let pre_gen = root
+            .join("work")
+            .join("generated")
+            .join(format!("{}-prenro", manifest.id));
+        let pre_build = root
+            .join("work")
+            .join("build")
+            .join(format!("{}-prenro", manifest.id));
+        let _ = fs::remove_dir_all(&pre_gen);
+        let _ = fs::remove_dir_all(&pre_build);
+        fs::create_dir_all(&pre_gen)?;
+        fs::create_dir_all(&pre_build)?;
+
+        let mut pre_lift = vec![
+            "lift".to_owned(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--out".to_owned(),
+            pre_gen.display().to_string(),
+            "--modules".to_owned(),
+            pre_mods.join(","),
+        ];
+        if !manifest.patches_file.trim().is_empty() {
+            let patches = bundle_dir.join(&manifest.patches_file);
+            if patches.is_file() {
+                pre_lift.push("--patches".to_owned());
+                pre_lift.push(patches.display().to_string());
+            }
+        }
+        run_streaming_command(&st_recomp, &pre_lift, root, &[], prog)?;
+
+        let ninja_pre = if cfg!(windows) {
+            bundle_dir.join("bin").join("ninja.exe")
+        } else {
+            bundle_dir.join("bin").join("ninja")
+        };
+        let pre_build_args = vec![
+            "build".to_owned(),
+            "--gen-dir".to_owned(),
+            pre_gen.display().to_string(),
+            "--out".to_owned(),
+            pre_build.display().to_string(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--romfs".to_owned(),
+            effective_romfs.display().to_string(),
+            "--profile".to_owned(),
+            root.join("profile").display().to_string(),
+            "--expected".to_owned(),
+            tmp_prenro_exp.display().to_string(),
+            "--runtime".to_owned(),
+            bundle_dir.join("runtime").display().to_string(),
+            "--runtime-lib".to_owned(),
+            bundle_dir.join(&manifest.runtime_lib).display().to_string(),
+            "--toolchain".to_owned(),
+            bundle_dir.join("llvm").display().to_string(),
+            "--deps".to_owned(),
+            bundle_dir.join("runtime").join("deps").display().to_string(),
+            "--bin".to_owned(),
+            bundle_dir.join("bin").display().to_string(),
+            "--ninja".to_owned(),
+            ninja_pre.display().to_string(),
+            "--modules".to_owned(),
+            pre_mods.join(","),
+            "--port-version".to_owned(),
+            manifest.port_version.clone(),
+        ];
+        run_streaming_command(&st_recomp, &pre_build_args, root, &[], prog)?;
+
+        let pre_exe = pre_build.join(manifest.platform_exe_name());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&pre_exe, fs::Permissions::from_mode(0o755));
+        }
+        let tmp_nro = pre_build.join("captured_runtime.nro");
+        let _ = fs::remove_file(&tmp_nro);
+        let capture_env = [
+            ("TOTK_GPU", "null".to_owned()),
+            ("NS2_DUMP_NRO", tmp_nro.display().to_string()),
+            ("SDL_VIDEODRIVER", "dummy".to_owned()),
+            ("SDL_AUDIODRIVER", "dummy".to_owned()),
+        ];
+        let _ = run_streaming_command_watched(
+            &pre_exe,
+            &["--seconds".to_owned(), "15".to_owned()],
+            &pre_build,
+            &capture_env,
+            prog,
+            30,
+        );
+        if !tmp_nro.is_file() {
+            let _ = fs::remove_dir_all(&pre_gen);
+            let _ = fs::remove_dir_all(&pre_build);
+            let _ = fs::remove_file(&tmp_prenro_exp);
+            bail!(
+                "Headless NRO capture pass did not produce {}. Ensure RomFS is intact and matches {}.",
+                tmp_nro.display(),
+                manifest.display_name
+            );
+        }
+
+        let dst_subsdk0 = exefs_dir.join("subsdk0");
+        let mut nro_conv_args = vec![
+            "nro-to-nso".to_owned(),
+            "--input".to_owned(),
+            tmp_nro.display().to_string(),
+            "--output".to_owned(),
+            dst_subsdk0.display().to_string(),
+        ];
+        if let Some(ref want) = want_sub_sha {
+            nro_conv_args.push("--want-sha256".to_owned());
+            nro_conv_args.push(want.clone());
+        }
+        run_streaming_command(&st_recomp, &nro_conv_args, root, &[], prog)?;
+
+        // Verify full ExeFS (including synthesized subsdk0) against the authoritative manifest
         run_streaming_command(
             &st_recomp,
             &[
-                "pack-romfs".to_owned(),
-                "--dir".to_owned(),
-                src_romfs.display().to_string(),
-                "--out".to_owned(),
-                romfs_packed.display().to_string(),
+                "verify-exefs".to_owned(),
+                "--exefs".to_owned(),
+                exefs_dir.display().to_string(),
+                "--expected".to_owned(),
+                full_expected.display().to_string(),
             ],
             root,
             &[],
             prog,
         )?;
-        romfs_packed.clone()
+
+        let _ = fs::remove_dir_all(&pre_gen);
+        let _ = fs::remove_dir_all(&pre_build);
+        let _ = fs::remove_file(&tmp_prenro_exp);
+    }
+
+    // Prepare dynamic .nro modules if the title manifest specifies `nro_prefix`
+    let nro_dir = root.join("work").join("nro");
+    let has_nro_prefix = !manifest.nro_prefix.trim().is_empty();
+    let use_nro_dir = if has_nro_prefix {
+        fs::create_dir_all(&nro_dir)?;
+        let count_nros = |dir: &Path| -> usize {
+            fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                })
+                .count()
+        };
+        if count_nros(&nro_dir) == 0 {
+            // Try loose RomFS/<nro_prefix>, dump_source/nro, or re-extracting from direct .nup (e.g. relink)
+            let mut copied = 0usize;
+            for cand in [
+                src_romfs.join(manifest.nro_prefix.trim()),
+                dump_source.join("romfs").join(manifest.nro_prefix.trim()),
+                dump_source.join("nro"),
+            ] {
+                if cand.is_dir() {
+                    if let Ok(entries) = fs::read_dir(&cand) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                            {
+                                let dst = nro_dir.join(entry.file_name());
+                                fs::copy(&p, &dst)?;
+                                copied += 1;
+                            }
+                        }
+                    }
+                    if copied > 0 {
+                        push_log(prog, format!("Staged {copied} dynamic .nro modules from {}", cand.display()));
+                        break;
+                    }
+                }
+            }
+            if copied == 0 && src_is_nup {
+                let tmp_out = root.join("work").join("nup-extracted");
+                fs::create_dir_all(&tmp_out)?;
+                let mut nro_args = vec![
+                    "extract-nup".to_owned(),
+                    src_romfs.display().to_string(),
+                    "--out".to_owned(),
+                    tmp_out.display().to_string(),
+                    "--only".to_owned(),
+                    "exefs".to_owned(),
+                    "--overlay-update".to_owned(),
+                    "--extract-nros-to".to_owned(),
+                    nro_dir.display().to_string(),
+                    "--extract-nros-prefix".to_owned(),
+                    manifest.nro_prefix.trim().to_owned(),
+                ];
+                if !manifest.title_id.trim().is_empty() {
+                    nro_args.push("--title-id".to_owned());
+                    nro_args.push(manifest.title_id.trim().to_owned());
+                }
+                run_streaming_command(&st_recomp, &nro_args, root, &[], prog)?;
+            }
+        }
+        let n = count_nros(&nro_dir);
+        if n == 0 {
+            bail!(
+                "No dynamic .nro modules found for prefix `{}` (checked {} and {})",
+                manifest.nro_prefix,
+                nro_dir.display(),
+                src_romfs.display()
+            );
+        }
+        push_log(prog, format!("Using {n} dynamic .nro modules from {}", nro_dir.display()));
+        true
+    } else {
+        false
     };
 
-    // Step 4: Lift ARM64 -> C
+    // Step 4: Lift ARM64 -> C (skip cleanly if existing lifted C already matches ExeFS + patches + NROs)
     let gen_dir = root.join("work").join("generated").join(&manifest.id);
     let build_out = root.join("work").join("build").join(&manifest.id);
     fs::create_dir_all(&gen_dir)?;
     fs::create_dir_all(&build_out)?;
 
-    set_stage(prog, "4/5 Lifting ARM64 modules to native C...", 0.60);
-    let mut lift_args = vec![
-        "lift".to_owned(),
-        "--exefs".to_owned(),
-        exefs_dir.display().to_string(),
-        "--out".to_owned(),
-        gen_dir.display().to_string(),
-        "--modules".to_owned(),
-        manifest.modules.join(","),
-    ];
-    if !manifest.patches_file.trim().is_empty() {
-        let patches = bundle_dir.join(&manifest.patches_file);
-        if patches.is_file() {
+    let patches_opt = if !manifest.patches_file.trim().is_empty() {
+        let p = bundle_dir.join(&manifest.patches_file);
+        p.is_file().then_some(p)
+    } else {
+        None
+    };
+    let lift_stamp_path = gen_dir.join(".st-lift-stamp");
+    let expected_lift_stamp = compute_lift_stamp(
+        &manifest.modules,
+        &expected,
+        patches_opt.as_deref(),
+        use_nro_dir.then_some(nro_dir.as_path()),
+        &st_recomp,
+    );
+    let lift_ready = lift_stamp_path.is_file()
+        && gen_dir.join("layout.json").is_file()
+        && manifest
+            .modules
+            .iter()
+            .all(|m| gen_dir.join(m).join("manifest.json").is_file())
+        && fs::read_to_string(&lift_stamp_path)
+            .ok()
+            .is_some_and(|s| s.trim() == expected_lift_stamp);
+
+    if lift_ready {
+        set_stage(
+            prog,
+            "4/5 Lifted C modules already up to date (fast relink)...",
+            0.70,
+        );
+        push_log(
+            prog,
+            "Skipping ARM64 re-lift: existing generated C matches ExeFS, patches, and toolchain.",
+        );
+    } else {
+        set_stage(prog, "4/5 Lifting ARM64 modules to native C...", 0.60);
+        let mut lift_args = vec![
+            "lift".to_owned(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--out".to_owned(),
+            gen_dir.display().to_string(),
+            "--modules".to_owned(),
+            manifest.modules.join(","),
+        ];
+        if use_nro_dir {
+            lift_args.push("--nro-dir".to_owned());
+            lift_args.push(nro_dir.display().to_string());
+        }
+        if let Some(ref patches) = patches_opt {
             lift_args.push("--patches".to_owned());
             lift_args.push(patches.display().to_string());
         }
+        run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
+        let _ = fs::write(&lift_stamp_path, format!("{expected_lift_stamp}\n"));
     }
-    run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
 
     // Step 5: Compile & link via st-recomp build
     set_stage(
@@ -975,11 +1343,24 @@ fn run_setup_pipeline_inner(
         "--port-version".to_owned(),
         manifest.port_version.clone(),
     ];
+    // Drop the previous build so Ninja always relinks, even when an update unpacked with old
+    // timestamps leaves the new runtime archive looking older than the executable.
+    let exe_name = manifest.platform_exe_name();
+    let built_exe = build_out.join(&exe_name);
+    match fs::remove_file(&built_exe) {
+        Ok(()) => push_log(
+            prog,
+            format!("Removed the previous build of {exe_name} so it is relinked"),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("remove {} before relinking", built_exe.display()));
+        }
+    }
     run_streaming_command(&st_recomp, &build_args, root, &[], prog)?;
 
     // Stage built executable & runtime support files into root
-    let exe_name = manifest.platform_exe_name();
-    let built_exe = build_out.join(&exe_name);
     if built_exe.is_file() {
         let dst_exe = root.join(&exe_name);
         let _ = fs::remove_file(&dst_exe);
@@ -1033,11 +1414,157 @@ fn run_setup_pipeline_inner(
             }
         }
     }
+    // Stage any direct-NUP TOTKRFS2 AOC indexes (e.g. Switch 2 Upgrade Pack aoc-1/aoc-index.bin) into root
+    if let Ok(entries) = fs::read_dir(&build_out) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("aoc-") || !entry.path().is_dir() {
+                continue;
+            }
+            let src_idx = entry.path().join("aoc-index.bin");
+            if !src_idx.is_file() {
+                continue;
+            }
+            let dst_dir = root.join(&name);
+            let _ = fs::create_dir_all(&dst_dir);
+            let _ = fs::copy(&src_idx, dst_dir.join("aoc-index.bin"));
+            let src_img = entry.path().join("romfs.bin");
+            if src_img.is_file() {
+                let _ = fs::copy(&src_img, dst_dir.join("romfs.bin"));
+            }
+        }
+    }
     let _ = sync_runtime_assets(manifest, root, bundle_dir);
     let stamp = compute_expected_build_stamp(manifest, bundle_dir);
     let _ = fs::write(root.join(".st-build-stamp"), format!("{stamp}\n"));
 
     Ok(())
+}
+
+/// println! for the prepare step's output, minus its panic: RecompLauncher may close the pipe it reads (or a shell may
+/// not attach one), and losing a progress line must not stop the build.
+macro_rules! emit {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+/// Prints a pipeline's progress to stdout the way RecompLauncher's prepare step reads it (recomplauncher.json,
+/// "prepare"): `progress <0-1> <text>` whenever the stage or the whole percent changes, and every log line as it is.
+/// `base` and `span` place this pipeline's 0..1 inside the whole step's 0..1. Stops when `done` is set, after a last pass.
+fn spawn_progress_printer(
+    prog: SharedProgress,
+    base: f32,
+    span: f32,
+    done: Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_line = (u32::MAX, String::new());
+        loop {
+            let finished = done.load(Ordering::Acquire);
+            let (logs, stage, progress) = match prog.lock() {
+                Ok(mut p) => (std::mem::take(&mut p.logs), p.stage.clone(), p.progress),
+                Err(_) => (Vec::new(), String::new(), 0.0),
+            };
+            let overall = (base + span * progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            for line in &logs {
+                if let Some(stage_here) = line.strip_prefix("==> ") {
+                    let key = ((overall * 100.0) as u32, stage_here.to_owned());
+                    if key != last_line {
+                        emit!("progress {overall:.2} {}", key.1);
+                        last_line = key;
+                    }
+                } else {
+                    emit!("{line}");
+                }
+            }
+            let key = ((overall * 100.0) as u32, stage);
+            if key != last_line && !key.1.is_empty() {
+                emit!("progress {overall:.2} {}", key.1);
+                last_line = key;
+            }
+            if finished {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+/// RecompLauncher's prepare step (`st-launcher --prepare --game <copy>`): builds the game with no window by running the
+/// same pipeline as SETUP / BUILD GAME, then the shader pre-warm, printing progress for RecompLauncher. With no copy, or
+/// one that is gone, it rebuilds from the `exefs/` and RomFS an earlier run staged in `root`, like UPDATE & RELINK.
+/// A copy rejected while it is found or verified prints `wrong-input game <reason>`. Returns the process exit code.
+pub fn run_prepare_headless(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+    game: Option<&Path>,
+) -> u8 {
+    let _ = sync_runtime_assets(manifest, root, bundle_dir);
+
+    let dump_source = match game {
+        Some(g) if g.exists() => g.to_path_buf(),
+        _ if root.join("exefs").join("main").is_file() => {
+            emit!(
+                "No copy given or it was moved; rebuilding from the files staged in {}",
+                root.display()
+            );
+            root.to_path_buf()
+        }
+        _ => {
+            let shown = game
+                .map(|g| g.display().to_string())
+                .unwrap_or_else(|| "(none)".to_owned());
+            emit!("wrong-input game The selected copy was not found: {shown}");
+            return 1;
+        }
+    };
+
+    let prog: SharedProgress = Arc::new(Mutex::new(PipelineProgress {
+        running: true,
+        progress: 0.02,
+        stage: "Starting setup".to_owned(),
+        ..Default::default()
+    }));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printer = spawn_progress_printer(Arc::clone(&prog), 0.0, 0.9, Arc::clone(&done));
+    let res = run_setup_pipeline_inner(manifest, root, bundle_dir, &dump_source, &prog);
+    let failed_stage = prog.lock().map(|p| p.stage.clone()).unwrap_or_default();
+    done.store(true, Ordering::Release);
+    let _ = printer.join();
+    if let Err(err) = res {
+        let msg = format!("{err:#}").split_whitespace().collect::<Vec<_>>().join(" ");
+        if failed_stage.starts_with("1/5")
+            || failed_stage.starts_with("2/5")
+            || failed_stage.starts_with("Starting")
+        {
+            emit!("wrong-input game {msg}");
+        }
+        emit!("Setup failed: {msg}");
+        return 1;
+    }
+
+    let warm: SharedProgress = Arc::new(Mutex::new(PipelineProgress {
+        running: true,
+        progress: 0.0,
+        stage: "Pre-warming shader cache".to_owned(),
+        ..Default::default()
+    }));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printer = spawn_progress_printer(Arc::clone(&warm), 0.9, 0.1, Arc::clone(&done));
+    let warm_res = run_prewarm_inner(manifest, root, bundle_dir, &warm);
+    done.store(true, Ordering::Release);
+    let _ = printer.join();
+    if let Err(err) = warm_res {
+        emit!(
+            "Shader pre-warm did not finish ({err:#}); the game translates the rest while you play."
+        );
+    }
+    emit!("progress 1 {} is ready to play", manifest.platform_exe_name());
+    0
 }
 
 /// Fast 1-click relink using existing `exefs/` + `romfs_packed/` (or `romfs/romfs.bin`) in `root`.
@@ -1049,6 +1576,128 @@ pub fn spawn_relink_pipeline(
     prog: SharedProgress,
 ) {
     spawn_setup_pipeline(manifest, root.clone(), bundle_dir, root, prog);
+}
+
+fn compute_lift_stamp(
+    modules: &[String],
+    expected_json: &Path,
+    patches: Option<&Path>,
+    nro_dir: Option<&Path>,
+    st_recomp: &Path,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"st-lift-stamp-v1\n");
+    h.update(modules.join(",").as_bytes());
+    h.update(b"\n");
+    if let Ok(bytes) = fs::read(expected_json) {
+        h.update(&bytes);
+    }
+    h.update(b"\n");
+    if let Some(p) = patches
+        && let Ok(bytes) = fs::read(p)
+    {
+        h.update(&bytes);
+    }
+    h.update(b"\n");
+    if let Some(dir) = nro_dir
+        && let Ok(rd) = fs::read_dir(dir)
+    {
+        let mut names: Vec<(String, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                {
+                    let len = e.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                    Some((e.file_name().to_string_lossy().into_owned(), len))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        for (n, len) in names {
+            h.update(n.as_bytes());
+            h.update(&len.to_le_bytes());
+        }
+    }
+    // Include st-recomp's reported version string so lifter codegen bumps re-lift cleanly,
+    // while runtime-only or launcher-only point updates skip re-lifting.
+    let ver = Command::new(st_recomp)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    h.update(ver.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
+    let mut files = 0usize;
+    fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            files += copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)
+                .with_context(|| format!("copy {} -> {}", sp.display(), dp.display()))?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
+fn backup_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+/// Copies `root/profile` into a timestamped folder under `root/profile-backups/`.
+pub fn backup_save_profile(root: &Path, title_id: &str) -> Result<PathBuf> {
+    let profile_dir = root.join("profile");
+    if !profile_dir.is_dir() {
+        bail!("No save profile folder exists yet at {}", profile_dir.display());
+    }
+    let backups_root = root.join("profile-backups");
+    let dst = backups_root.join(format!("{title_id}-backup-{}", backup_timestamp()));
+    let copied = copy_dir_recursive(&profile_dir, &dst)?;
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&dst);
+        bail!("Save profile folder is currently empty (nothing to back up).");
+    }
+    Ok(dst)
+}
+
+/// Automatically backs up `root/profile` first (if non-empty), then resets `profile/save` and
+/// `profile/save-tx` so the game starts cleanly with a fresh save profile (YATMB #63).
+pub fn reset_save_profile(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
+    let profile_dir = root.join("profile");
+    let backup = if profile_dir.is_dir() {
+        match backup_save_profile(root, title_id) {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    for sub in ["save", "save-tx"] {
+        let p = profile_dir.join(sub);
+        if p.exists() {
+            fs::remove_dir_all(&p)
+                .with_context(|| format!("remove {} while resetting save profile", p.display()))?;
+        }
+    }
+    Ok(backup)
 }
 
 pub fn spawn_prewarm_shaders(
@@ -1107,6 +1756,10 @@ fn run_prewarm_inner(
     } else if inspect_totkrfs2_nup_path(&root.join("romfs-index.bin")).is_some_and(|p| p.is_file())
     {
         root.join("romfs-index.bin")
+    } else if let Some(loose) = inspect_totkrfs3_dir_path(&root.join("romfs-index.bin"))
+        .filter(|p| p.is_dir())
+    {
+        loose
     } else {
         root.join("romfs")
     };
@@ -1269,9 +1922,42 @@ fn run_prewarm_inner(
             args.push("--exefs".to_owned());
             args.push(exefs.display().to_string());
         }
-        // Outer launcher watchdog slightly above inner batch timeout
-        let outer_watchdog = sh.batch_timeout_secs.saturating_add(60).max(120);
+        // Outer launcher watchdog well above inner batch timeout; reset continuously by batch & pack progress
+        let outer_watchdog = sh.batch_timeout_secs.saturating_add(120).max(300);
         run_streaming_command_watched(&st_recomp, &args, root, &[], prog, outer_watchdog)?;
+
+        // Warm the GPU Vulkan driver's compute pipeline cache offline (per-thread VkPipelineCaches merged into
+        // pipeline-cache.bin) so first-time UE5 Niagara/post-process compute shaders never hitch during gameplay.
+        if root.join("shader-prepared.bin").is_file() {
+            set_stage(
+                prog,
+                format!(
+                    "Warming GPU Vulkan compute driver cache ({} --warm-shaders)...",
+                    manifest.platform_exe_name()
+                ),
+                0.88,
+            );
+            let env_warm = [
+                ("TOTK_WARM_COMPUTE_ONLY", "1".to_owned()),
+                ("TOTK_VOLUME", "0".to_owned()),
+                ("NS2_VOLUME", "0".to_owned()),
+            ];
+            if let Err(err) = run_streaming_command_watched(
+                &exe,
+                &["--warm-shaders".to_owned()],
+                root,
+                &env_warm,
+                prog,
+                sh.idle_timeout_secs.max(120),
+            ) {
+                push_log(
+                    prog,
+                    format!(
+                        "NOTE: Optional GPU compute cache warm skipped ({err:#}); shader-cache.pack is ready."
+                    ),
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -1309,7 +1995,7 @@ pub fn launch_game_process(
     manifest: &TitleManifest,
     root: &Path,
     bundle_dir: &Path,
-) -> Result<()> {
+) -> Result<Child> {
     let _ = sync_runtime_assets(manifest, root, bundle_dir);
     let exe = root.join(manifest.platform_exe_name());
     if !exe.is_file() {
@@ -1333,9 +2019,10 @@ pub fn launch_game_process(
         };
         cmd.env("LD_LIBRARY_PATH", next);
     }
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .with_context(|| format!("failed to launch {}", exe.display()))?;
-    Ok(())
+    Ok(child)
 }
 
 pub fn open_folder_native(path: &Path) {

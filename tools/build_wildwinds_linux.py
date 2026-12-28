@@ -184,6 +184,7 @@ Name=SteelTemple WildWinds
 Comment=Breath of the Wild - Switch 2 Edition PC Launcher and Setup Hub
 Exec=AppRun
 Icon=steeltemple-wildwinds
+StartupWMClass=botwns2-launcher
 Categories=Game;
 Terminal=false
 """
@@ -201,7 +202,7 @@ def read_version() -> str:
         txt = vfile.read_text(encoding="utf-8-sig").strip()
         if txt:
             return txt.splitlines()[0].strip()
-    return "0.2.1"
+    return "0.2.2"
 
 
 def version_slug(ver: str) -> str:
@@ -821,6 +822,8 @@ def stage_sources_and_assets(appdir: Path, sysroot: Path, dl_dir: Path, work_dir
     (appdir / "title.json").write_text(json.dumps(title_data, indent=2) + "\n", encoding="utf-8")
 
     shutil.copy2(ROOT / "botw.ini.example", appdir / "botw.ini.example")
+    if (ROOT / "recomplauncher.json").is_file():
+        shutil.copy2(ROOT / "recomplauncher.json", appdir / "recomplauncher.json")
     (appdir / "VERSION").write_text(ver + "\n", encoding="utf-8")
     shutil.copy2(ROOT / "LICENSE", appdir / "LICENSE")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", appdir / "THIRD_PARTY_NOTICES.md")
